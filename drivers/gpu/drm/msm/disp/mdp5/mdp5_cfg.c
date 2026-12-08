@@ -1313,24 +1313,20 @@ static const struct mdp5_cfg_hw sdm660_config = {
 	},
 	.pipe_vig = {
 		.count = 2,
-		.base = { 0x04000, 0x6000 },
+		.base = { 0x04000, 0x06000 },
+		/*
+		 * SDM660 (MDP v3.2) VIG uses QSEED3 (+0xa00) and 10-bit CSC
+		 * (+0x1a00), not QSEED2/CSC_1; omit SCALE/CSC/DECIMATION caps
+		 * so all 4 real SSPP pipes (VIG0/1 + DMA0/1) scan out cleanly.
+		 */
 		.caps = MDP_PIPE_CAP_HFLIP	|
 			MDP_PIPE_CAP_VFLIP	|
-			MDP_PIPE_CAP_SCALE	|
-			MDP_PIPE_CAP_CSC	|
-			MDP_PIPE_CAP_DECIMATION	|
 			MDP_PIPE_CAP_SW_PIX_EXT	|
 			0,
 	},
 	.pipe_rgb = {
-		.count = 4,
-		.base = { 0x14000, 0x16000, 0x18000, 0x1a000 },
-		.caps = MDP_PIPE_CAP_HFLIP	|
-			MDP_PIPE_CAP_VFLIP	|
-			MDP_PIPE_CAP_SCALE	|
-			MDP_PIPE_CAP_DECIMATION	|
-			MDP_PIPE_CAP_SW_PIX_EXT	|
-			0,
+		/* SDM660 hardware has 0 RGB pipes (only 2 VIG + DMA + CURSOR) */
+		.count = 0,
 	},
 	.pipe_dma = {
 		.count = 2, /* driver supports max of 2 currently */

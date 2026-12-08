@@ -580,6 +580,8 @@ int adreno_hw_init(struct msm_gpu *gpu)
 		if (!ring)
 			continue;
 
+		memset(ring->start, 0, MSM_GPU_RINGBUFFER_SZ);
+		wmb();
 		ring->cur = ring->start;
 		ring->next = ring->start;
 		ring->memptrs->rptr = 0;

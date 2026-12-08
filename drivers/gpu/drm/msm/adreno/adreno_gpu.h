@@ -263,6 +263,7 @@ struct adreno_platform_config {
 			__ret = 0;                         \
 			break;                             \
 		}                                          \
+		cpu_relax();                               \
 	} while (time_before(jiffies, __t));               \
 	__ret;                                             \
 })

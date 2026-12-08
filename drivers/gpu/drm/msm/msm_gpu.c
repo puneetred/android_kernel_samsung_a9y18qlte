@@ -438,16 +438,37 @@ static void recover_worker(struct kthread_work *work)
 
 		/*
 		 * Replay all remaining submits starting with highest priority
-		 * ring
+		 * ring without holding submit_lock (IRQs disabled) across
+		 * submit(), which may busy-wait in adreno_wait_ring().
 		 */
-		for (i = 0; i < gpu->nr_rings; i++) {
+		for (i = 0; i < gpu->nr_rings && !gpu->needs_hw_init; i++) {
 			struct msm_ringbuffer *ring = gpu->rb[i];
+			uint32_t last_seqno = 0;
+			bool has_last = false;
 			unsigned long flags;
 
-			spin_lock_irqsave(&ring->submit_lock, flags);
-			list_for_each_entry(submit, &ring->submits, node)
-				gpu->funcs->submit(gpu, submit);
-			spin_unlock_irqrestore(&ring->submit_lock, flags);
+			while (true) {
+				struct msm_gem_submit *next = NULL;
+
+				spin_lock_irqsave(&ring->submit_lock, flags);
+				list_for_each_entry(submit, &ring->submits, node) {
+					if (!has_last || fence_after(submit->seqno, last_seqno)) {
+						next = submit;
+						break;
+					}
+				}
+				if (next)
+					msm_gem_submit_get(next);
+				spin_unlock_irqrestore(&ring->submit_lock, flags);
+
+				if (!next)
+					break;
+
+				gpu->funcs->submit(gpu, next);
+				last_seqno = next->seqno;
+				has_last = true;
+				msm_gem_submit_put(next);
+			}
 		}
 	}
 
@@ -761,12 +782,20 @@ void msm_gpu_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 {
 	struct msm_ringbuffer *ring = submit->ring;
 	unsigned long flags;
+	int ret;
 
 	WARN_ON(!mutex_is_locked(&gpu->lock));
 
 	pm_runtime_get_sync(&gpu->pdev->dev);
 
-	msm_gpu_hw_init(gpu);
+	ret = msm_gpu_hw_init(gpu);
+	if (ret) {
+		DRM_DEV_ERROR(gpu->dev->dev, "%s: hw_init failed (%d), resetting\n",
+			      gpu->name, ret);
+		gpu->funcs->pm_suspend(gpu);
+		gpu->funcs->pm_resume(gpu);
+		ret = msm_gpu_hw_init(gpu);
+	}
 
 	submit->seqno = submit->hw_fence->seqno;
 
