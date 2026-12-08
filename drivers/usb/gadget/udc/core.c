@@ -1641,6 +1641,8 @@ static int gadget_match_driver(struct device *dev, const struct device_driver *d
 	return 1;
 }
 
+extern void kmsg_sync_checkpoint(const char *tag);
+
 static int gadget_bind_driver(struct device *dev)
 {
 	struct usb_gadget *gadget = dev_to_usb_gadget(dev);
@@ -1659,6 +1661,8 @@ static int gadget_bind_driver(struct device *dev)
 	mutex_unlock(&udc_lock);
 
 	dev_dbg(&udc->dev, "binding gadget driver [%s]\n", driver->function);
+	pr_info(">>> [UDC-CORE] gadget_bind_driver(%s) vbus=%d <<<\n",
+		 driver->function ?: "?", udc->vbus);
 
 	usb_gadget_udc_set_speed(udc, driver->max_speed);
 
@@ -1681,6 +1685,7 @@ static int gadget_bind_driver(struct device *dev)
 	mutex_unlock(&udc->connect_lock);
 
 	kobject_uevent(&udc->dev.kobj, KOBJ_CHANGE);
+	kmsg_sync_checkpoint("gadget_bind: post uevent");
 	return 0;
 
  err_connect_control:

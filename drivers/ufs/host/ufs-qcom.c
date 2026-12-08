@@ -26,6 +26,8 @@
 #include "ufshcd-pltfrm.h"
 #include "ufs-qcom.h"
 
+extern void qcom_sdm660_pet_watchdog(void);
+
 #define MCQ_QCFGPTR_MASK	GENMASK(7, 0)
 #define MCQ_QCFGPTR_UNIT	0x200
 #define MCQ_SQATTR_OFFSET(c) \
@@ -294,6 +296,16 @@ static int ufs_qcom_host_reset(struct ufs_hba *hba)
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	bool reenable_intr;
 
+	/*
+	 * SDM660 / MSM8998 (HW version 3.x) UFS host controllers cannot be reset via
+	 * GCC_UFS_BCR during normal power-up sequence without causing an AXI bus fault (SError).
+	 * Stock Samsung kernel never performs core_reset during boot.
+	 */
+	if (host->hw_ver.major <= 3) {
+		qcom_sdm660_pet_watchdog();
+		return 0;
+	}
+
 	if (!host->core_reset)
 		return 0;
 
@@ -348,6 +360,8 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 	enum phy_mode mode;
 	int ret;
 
+	qcom_sdm660_pet_watchdog();
+
 	/*
 	 * HW ver 5 can only support up to HS-G5 Rate-A due to HW limitations.
 	 * If the HS-G5 PHY gear is used, update host_params->hs_rate to Rate-A,
@@ -370,6 +384,7 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 	if (phy->power_count)
 		phy_power_off(phy);
 
+	qcom_sdm660_pet_watchdog();
 
 	/* phy initialization - calibrate the phy */
 	ret = phy_init(phy);
@@ -383,6 +398,8 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 	if (ret)
 		goto out_disable_phy;
 
+	qcom_sdm660_pet_watchdog();
+
 	/* power on phy - start serdes and phy's power and clocks */
 	ret = phy_power_on(phy);
 	if (ret) {
@@ -390,6 +407,8 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 			__func__, ret);
 		goto out_disable_phy;
 	}
+
+	qcom_sdm660_pet_watchdog();
 
 	ufs_qcom_select_unipro_mode(host);
 
@@ -1098,6 +1117,8 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 
 	ufs_qcom_get_controller_revision(hba, &host->hw_ver.major,
 		&host->hw_ver.minor, &host->hw_ver.step);
+
+	qcom_sdm660_pet_watchdog();
 
 	host->dev_ref_clk_ctrl_mmio = hba->mmio_base + REG_UFS_CFG1;
 	host->dev_ref_clk_en_mask = BIT(26);

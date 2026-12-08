@@ -1,0 +1,844 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Qualcomm SDM660 OSM CPUFreq and CPRh Open-Loop Voltage Scaling Driver
+ * for mainline Linux 6.12 (Samsung Galaxy A9 2018 / a9y18qlte).
+ */
+
+#define pr_fmt(fmt) "qcom-osm-sdm660: " fmt
+
+#include <linux/bitops.h>
+#include <linux/clk.h>
+#include <linux/cpu.h>
+#include <linux/cpufreq.h>
+#include <linux/delay.h>
+#include <linux/err.h>
+#include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/io.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/pm_opp.h>
+#include <asm/cputype.h>
+#include <asm/smp_plat.h>
+
+#define OSM_TABLE_SIZE				40
+#define OSM_CLUSTER_OFFSET			0x2000
+#define OSM_REG_SIZE				32
+
+#define OSM_ENABLE_REG				0x1004
+#define OSM_CC_ZERO_BEHAV_CTRL			0x100C
+#define OSM_SPM_CC_HYSTERESIS			0x101C
+#define OSM_SPM_CC_DCVS_DISABLE			0x1020
+#define OSM_SPM_CORE_RET_MAPPING		0x1024
+#define OSM_LLM_FREQ_VOTE_HYSTERESIS		0x102C
+#define OSM_LLM_VOLT_VOTE_HYSTERESIS		0x1030
+#define OSM_LLM_INTF_DCVS_DISABLE		0x1034
+#define OSM_SEQ_REG1_OFFSET			0x1048
+#define OSM_PDN_FSM_CTRL_REG			0x1070
+#define OSM_CC_BOOST_TIMER_REG0			0x1074
+#define OSM_CC_BOOST_TIMER_REG1			0x1078
+#define OSM_CC_BOOST_TIMER_REG2			0x107C
+#define OSM_DCVS_BOOST_TIMER_REG0		0x1084
+#define OSM_DCVS_BOOST_TIMER_REG1		0x1088
+#define OSM_DCVS_BOOST_TIMER_REG2		0x108C
+#define OSM_PS_BOOST_TIMER_REG0			0x1094
+#define OSM_PS_BOOST_TIMER_REG1			0x1098
+#define OSM_PS_BOOST_TIMER_REG2			0x109C
+#define OSM_BOOST_PROG_SYNC_DELAY_REG		0x10A0
+#define OSM_DROOP_CTRL_REG			0x10A4
+#define OSM_DROOP_RELEASE_TIMER_CTRL		0x10A8
+#define OSM_DROOP_UNSTALL_TIMER_CTRL_REG	0x10AC
+#define OSM_DROOP_WAIT_TO_RELEASE_TIMER0	0x10B0
+#define OSM_DCVS_DROOP_TIMER_CTRL		0x10B8
+#define OSM_DROOP_PROG_SYNC_DELAY_REG		0x10BC
+#define OSM_PLL_SW_OVERRIDE_EN			0x10C0
+
+#define OSM_INDEX_REG				0x1150
+#define OSM_FREQ_REG				0x1154
+#define OSM_VOLT_REG				0x1158
+#define OSM_OVERRIDE_REG			0x115C
+#define OSM_SPARE_REG				0x1164
+
+#define OSM_CYCLE_COUNTER_CTRL_REG		0x1F00
+#define OSM_CYCLE_COUNTER_STATUS_REG		0x1F04
+#define OSM_DCVS_PERF_STATE_DESIRED_REG		0x1F10
+
+#define SAW4_AVS_CTL				0x904
+#define SAW4_AVS_LIMIT				0x908
+#define SAW4_PMIC_STS				0xC18
+
+#define OSM_SEQ_REG(n)				(0x300 + (n) * 4)
+
+#define APCS_OSM_CMD_RCGR			0x12C
+#define APCS_OSM_CFG_RCGR			0x130
+#define APCS_ITM_PRESENT			0x43C
+
+#define CPR3_REG_CPR_CTL			0x4
+#define CPR3_CPR_CTL_LOOP_EN			BIT(0)
+#define CPR4_REG_MISC				0x700
+#define CPR4_MISC_RESET_STEP_QUOT_LOOP_EN	BIT(2)
+#define CPR4_REG_SAW_ERROR_STEP_LIMIT		0x7A4
+#define CPR4_REG_MARGIN_TEMP_CORE_TIMERS	0x7A8
+#define CPR4_REG_MARGIN_ADJ_CTL			0x7F8
+#define CPR4_MARGIN_ADJ_CTL_HW_CLOSED_LOOP_EN	BIT(4)
+#define CPR4_MARGIN_ADJ_CTL_PER_RO_KV_MARGIN_EN	BIT(7)
+#define CPR4_MARGIN_ADJ_CTL_PMIC_STEP_SIZE_MASK	GENMASK(16, 12)
+#define CPR4_MARGIN_ADJ_CTL_PMIC_STEP_SIZE_SHIFT 12
+#define CPR4_MARGIN_ADJ_CTL_KV_STEP_QUOT_MASK	GENMASK(31, 26)
+#define CPRH_REG_CORNER(c)			(0x3A00 + 4 * (c))
+#define CPRH_CORNER_INIT_VOLT_MASK		GENMASK(7, 0)
+#define CPRH_CORNER_FLOOR_VOLT_SHIFT		8
+#define CPRH_CORNER_FLOOR_VOLT_MASK		GENMASK(15, 8)
+#define CPRH_CORNER_CPR_CL_DISABLE		BIT(29)
+
+#define CPRH_REG_CTL				0x3AA0
+#define CPRH_REG_STATUS				0x3AA4
+#define CPRH_CTL_OSM_ENABLED			BIT(0)
+#define CPRH_CTL_BASE_VOLT_SHIFT		1
+#define CPRH_CTL_MODE_SWITCH_DELAY_SHIFT	17
+#define CPRH_CTL_VOLT_MULT_SHIFT		25
+
+#define SDM660_CPR_BASE_UV			400000
+#define SDM660_CPR_STEP_UV			4000
+#define SDM660_FUSE_STEP_UV			10000
+#define SDM660_FUSE_LEN				6
+#define SDM660_APM_CROSSOVER_UV			872000
+
+#define MAX_CORNERS				8
+
+struct osm_lut_entry {
+	u32 freq_hz;
+	u32 freq_data;
+	u32 override_data;
+	u32 spare_data;
+	u32 vc; /* 0-based corner index */
+};
+
+struct fuse_seg {
+	u32 row;
+	u8 start;
+	u8 end;
+};
+
+struct osm_cluster_data {
+	int cluster_id; /* 0 = pwr, 1 = perf */
+	void __iomem *osm_base;
+	void __iomem *cprh_base;
+	void __iomem *saw_base;
+	phys_addr_t osm_pbase;
+	const struct osm_lut_entry *lut;
+	int num_entries;
+	u32 apm_threshold_vc;
+	u32 apm_threshold_pre_vc;
+	u32 apm_crossover_vc;
+	u32 open_loop_uv[MAX_CORNERS];
+	struct cpufreq_frequency_table *freq_table;
+	cpumask_t cpus;
+	struct cpufreq_policy *policy;
+};
+
+static struct osm_cluster_data osm_clusters[2];
+
+static const struct osm_lut_entry pwrcl_lut_bin014[] = {
+	{  300000000, 0x0004000f, 0x01200020, 0x1, 0 },
+	{  633600000, 0x05040021, 0x03200020, 0x1, 1 },
+	{  902400000, 0x0404002f, 0x04260026, 0x1, 2 },
+	{ 1113600000, 0x0404003a, 0x052e002e, 0x2, 3 },
+	{ 1401600000, 0x04040049, 0x073a003a, 0x2, 4 },
+	{ 1536000000, 0x04040050, 0x08400040, 0x2, 5 },
+	{ 1747200000, 0x0404005b, 0x09480048, 0x2, 6 },
+	{ 1843200000, 0x04040060, 0x094c004c, 0x3, 7 },
+};
+
+static const struct osm_lut_entry pwrcl_lut_bin3[] = {
+	{  300000000, 0x0004000f, 0x01200020, 0x1, 0 },
+	{  633600000, 0x05040021, 0x03200020, 0x1, 1 },
+	{  902400000, 0x0404002f, 0x04260026, 0x1, 2 },
+	{ 1113600000, 0x0404003a, 0x052e002e, 0x2, 3 },
+	{ 1401600000, 0x04040049, 0x073a003a, 0x2, 4 },
+	{ 1536000000, 0x04040050, 0x08400040, 0x2, 5 },
+	{ 1612800000, 0x04040054, 0x09430043, 0x2, 6 },
+};
+
+static const struct osm_lut_entry perfcl_lut_bin0[] = {
+	{  300000000, 0x0004000f, 0x01200020, 0x1, 0 },
+	{ 1113600000, 0x0404003a, 0x052e002e, 0x1, 1 },
+	{ 1401600000, 0x04040049, 0x073a003a, 0x2, 2 },
+	{ 1747200000, 0x0404005b, 0x09480048, 0x2, 3 },
+	{ 1958400000, 0x04040066, 0x0a510051, 0x2, 4 },
+	{ 2150400000, 0x04040070, 0x0b590059, 0x2, 5 },
+	{ 2457600000, 0x04040080, 0x0c660066, 0x3, 6 },
+};
+
+static const struct osm_lut_entry perfcl_lut_bin1[] = {
+	{  300000000, 0x0004000f, 0x01200020, 0x1, 0 },
+	{ 1113600000, 0x0404003a, 0x052e002e, 0x1, 1 },
+	{ 1401600000, 0x04040049, 0x073a003a, 0x2, 2 },
+	{ 1747200000, 0x0404005b, 0x09480048, 0x2, 3 },
+	{ 1958400000, 0x04040066, 0x0a510051, 0x2, 4 },
+	{ 2150400000, 0x04040070, 0x0b590059, 0x2, 0x5 },
+	{ 2208000000, 0x04040073, 0x0b5c005c, 0x3, 6 },
+};
+
+static const struct osm_lut_entry perfcl_lut_bin3[] = {
+	{  300000000, 0x0004000f, 0x01200020, 0x1, 0 },
+	{ 1113600000, 0x0404003a, 0x052e002e, 0x1, 1 },
+	{ 1401600000, 0x04040049, 0x073a003a, 0x2, 2 },
+	{ 1747200000, 0x0404005b, 0x09480048, 0x2, 3 },
+	{ 1804800000, 0x0404005e, 0x094b004b, 0x2, 4 },
+};
+
+static const struct osm_lut_entry perfcl_lut_bin4[] = {
+	{  300000000, 0x0004000f, 0x01200020, 0x1, 0 },
+	{ 1113600000, 0x0404003a, 0x052e002e, 0x1, 1 },
+	{ 1401600000, 0x04040049, 0x073a003a, 0x2, 2 },
+	{ 1747200000, 0x0404005b, 0x09480048, 0x2, 3 },
+	{ 1958400000, 0x04040066, 0x0a510051, 0x2, 4 },
+};
+
+static const struct fuse_seg pwrcl_init_v_fuse[5] = {
+	{ 67, 34, 39 },
+	{ 67, 28, 33 },
+	{ 71,  3,  8 },
+	{ 67, 22, 27 },
+	{ 67, 16, 21 },
+};
+
+static const struct fuse_seg perfcl_init_v_fuse[5] = {
+	{ 69, 17, 22 },
+	{ 69, 23, 28 },
+	{ 69, 11, 16 },
+	{ 69,  5, 10 },
+	{ 70, 42, 47 },
+};
+
+static const int pwrcl_ref_uv[5]   = { 644000, 724000, 788000, 868000, 1068000 };
+static const int perfcl_ref_uv[5]  = { 724000, 788000, 868000, 988000, 1068000 };
+static const int pwrcl_adj_uv[5]   = { -4000, 4000, 7000, 19000, -8000 };
+static const int perfcl_adj_uv[5]  = { 16000, 27000, 39000, 39000, 20000 };
+
+static const u32 pwrcl_floor_uv[8] = {
+	588000, 588000, 596000, 652000, 712000, 744000, 784000, 844000
+};
+static const u32 pwrcl_ceil_uv[8] = {
+	724000, 724000, 724000, 788000, 868000, 1068000, 1068000, 1068000
+};
+static const u32 perfcl_floor_uv[7] = {
+	588000, 596000, 652000, 712000, 744000, 784000, 844000
+};
+static const u32 perfcl_ceil_uv[7] = {
+	724000, 724000, 788000, 868000, 988000, 988000, 1068000
+};
+
+static inline u32 read_fuse_bits(void __iomem *efuse_base,
+				 const struct fuse_seg *seg)
+{
+	u64 row_val = readq_relaxed(efuse_base + seg->row * 8);
+	u8 bits = seg->end - seg->start + 1;
+
+	return (u32)((row_val >> seg->start) & ((1ULL << bits) - 1));
+}
+
+static int decode_open_loop_fuse(int ref_uv, u32 fuse)
+{
+	int sign = (fuse & BIT(SDM660_FUSE_LEN - 1)) ? -1 : 1;
+	int steps = fuse & (BIT(SDM660_FUSE_LEN - 1) - 1);
+
+	return ref_uv + sign * steps * SDM660_FUSE_STEP_UV;
+}
+
+static u32 interpolate_uv(u64 x1, u64 y1, u64 x2, u64 y2, u64 x)
+{
+	u64 temp;
+
+	if (x1 >= x2 || y1 > y2 || x1 > x || x > x2)
+		return (u32)y2;
+
+	temp = (x2 - x) * (y2 - y1);
+	do_div(temp, (u32)(x2 - x1));
+	return (u32)(y2 - temp);
+}
+
+static u32 volt_to_cprh_steps(u32 uv)
+{
+	if (uv <= SDM660_CPR_BASE_UV)
+		return 0;
+
+	return min_t(u32, 255,
+		     DIV_ROUND_UP(uv - SDM660_CPR_BASE_UV, SDM660_CPR_STEP_UV));
+}
+
+static void init_cluster_cprh(struct osm_cluster_data *c, void __iomem *efuse,
+			      u32 speedbin)
+{
+	int fuse_uv[5];
+	const struct fuse_seg *segs = c->cluster_id == 0 ?
+		pwrcl_init_v_fuse : perfcl_init_v_fuse;
+	const int *ref_uv = c->cluster_id == 0 ? pwrcl_ref_uv : perfcl_ref_uv;
+	const int *adj_uv = c->cluster_id == 0 ? pwrcl_adj_uv : perfcl_adj_uv;
+	const u32 *floor_tbl = c->cluster_id == 0 ?
+		pwrcl_floor_uv : perfcl_floor_uv;
+	const u32 *ceil_tbl = c->cluster_id == 0 ?
+		pwrcl_ceil_uv : perfcl_ceil_uv;
+	int i, n_corners = c->num_entries;
+	u32 reg, cpr_ctl;
+
+	for (i = 0; i < 5; i++) {
+		u32 raw = read_fuse_bits(efuse, &segs[i]);
+
+		fuse_uv[i] = decode_open_loop_fuse(ref_uv[i], raw) + adj_uv[i];
+		if (c->cluster_id == 1 && speedbin == 3 && i == 4)
+			fuse_uv[i] = fuse_uv[3];
+		if (i > 0 && fuse_uv[i] < fuse_uv[i - 1])
+			fuse_uv[i] = fuse_uv[i - 1];
+	}
+
+	if (c->cluster_id == 0) {
+		/* pwrcl: 8 corners (or 7 for bin 3); fmax_map = <2 3 4 5 8> (0-based: 1,2,3,4,max) */
+		c->open_loop_uv[0] = fuse_uv[0];
+		c->open_loop_uv[1] = fuse_uv[0];
+		c->open_loop_uv[2] = fuse_uv[1];
+		c->open_loop_uv[3] = fuse_uv[2];
+		c->open_loop_uv[4] = fuse_uv[3];
+		if (n_corners == 7) {
+			c->open_loop_uv[5] = interpolate_uv(
+				c->lut[4].freq_hz, fuse_uv[3],
+				c->lut[6].freq_hz, fuse_uv[4],
+				c->lut[5].freq_hz);
+			c->open_loop_uv[6] = fuse_uv[4];
+		} else {
+			c->open_loop_uv[5] = interpolate_uv(
+				c->lut[4].freq_hz, fuse_uv[3],
+				c->lut[7].freq_hz, fuse_uv[4],
+				c->lut[5].freq_hz);
+			c->open_loop_uv[6] = interpolate_uv(
+				c->lut[4].freq_hz, fuse_uv[3],
+				c->lut[7].freq_hz, fuse_uv[4],
+				c->lut[6].freq_hz);
+			c->open_loop_uv[7] = fuse_uv[4];
+		}
+	} else {
+		/* perfcl: fmax_map = <2 3 4 6 7> (0-based: 1,2,3,5,6) */
+		c->open_loop_uv[0] = fuse_uv[0];
+		c->open_loop_uv[1] = fuse_uv[0];
+		c->open_loop_uv[2] = fuse_uv[1];
+		c->open_loop_uv[3] = fuse_uv[2];
+		if (n_corners >= 7) {
+			c->open_loop_uv[4] = interpolate_uv(
+				c->lut[3].freq_hz, fuse_uv[2],
+				c->lut[5].freq_hz, fuse_uv[3],
+				c->lut[4].freq_hz);
+			c->open_loop_uv[5] = fuse_uv[3];
+			c->open_loop_uv[6] = fuse_uv[4];
+		} else {
+			c->open_loop_uv[4] = fuse_uv[3];
+		}
+	}
+
+	c->apm_threshold_vc = 0;
+	c->apm_threshold_pre_vc = 0;
+	for (i = 0; i < n_corners; i++) {
+		u32 fl = floor_tbl[i];
+		u32 ce = ceil_tbl[i];
+		u32 ol = clamp(c->open_loop_uv[i], fl, ce);
+		u32 ol_step = volt_to_cprh_steps(ol);
+		u32 fl_step = volt_to_cprh_steps(fl);
+
+		c->open_loop_uv[i] = SDM660_CPR_BASE_UV + ol_step * SDM660_CPR_STEP_UV;
+
+		if (!c->apm_threshold_vc && c->open_loop_uv[i] >= SDM660_APM_CROSSOVER_UV) {
+			c->apm_threshold_vc = i;
+			c->apm_threshold_pre_vc = i > 0 ? i - 1 : 0;
+		}
+
+		reg = (ol_step & CPRH_CORNER_INIT_VOLT_MASK) |
+		      ((fl_step << CPRH_CORNER_FLOOR_VOLT_SHIFT) & CPRH_CORNER_FLOOR_VOLT_MASK) |
+		      CPRH_CORNER_CPR_CL_DISABLE;
+		writel_relaxed(reg, c->cprh_base + CPRH_REG_CORNER(i));
+	}
+
+	/* Appended APM crossover virtual corner at corner_count */
+	c->apm_crossover_vc = n_corners;
+	{
+		u32 apm_step = volt_to_cprh_steps(SDM660_APM_CROSSOVER_UV);
+
+		reg = (apm_step & CPRH_CORNER_INIT_VOLT_MASK) |
+		      ((apm_step << CPRH_CORNER_FLOOR_VOLT_SHIFT) & CPRH_CORNER_FLOOR_VOLT_MASK) |
+		      CPRH_CORNER_CPR_CL_DISABLE;
+		writel_relaxed(reg, c->cprh_base + CPRH_REG_CORNER(c->apm_crossover_vc));
+	}
+
+	/* Reset step quot loop, configure PMIC step size & settling timers (open-loop) */
+	reg = readl_relaxed(c->cprh_base + CPR4_REG_MISC);
+	reg |= CPR4_MISC_RESET_STEP_QUOT_LOOP_EN;
+	writel_relaxed(reg, c->cprh_base + CPR4_REG_MISC);
+
+	reg = readl_relaxed(c->cprh_base + CPR4_REG_MARGIN_ADJ_CTL);
+	reg &= ~(CPR4_MARGIN_ADJ_CTL_PMIC_STEP_SIZE_MASK |
+		 CPR4_MARGIN_ADJ_CTL_KV_STEP_QUOT_MASK |
+		 CPR4_MARGIN_ADJ_CTL_PER_RO_KV_MARGIN_EN |
+		 CPR4_MARGIN_ADJ_CTL_HW_CLOSED_LOOP_EN);
+	reg |= (SDM660_CPR_STEP_UV / 1000) << CPR4_MARGIN_ADJ_CTL_PMIC_STEP_SIZE_SHIFT;
+	writel_relaxed(reg, c->cprh_base + CPR4_REG_MARGIN_ADJ_CTL);
+
+	reg = readl_relaxed(c->cprh_base + CPR4_REG_SAW_ERROR_STEP_LIMIT);
+	reg &= ~GENMASK(9, 0);
+	reg |= (1 << 0) | (1 << 5);
+	writel_relaxed(reg, c->cprh_base + CPR4_REG_SAW_ERROR_STEP_LIMIT);
+
+	reg = readl_relaxed(c->cprh_base + CPR4_REG_MARGIN_TEMP_CORE_TIMERS);
+	reg &= ~GENMASK(28, 18);
+	reg |= 33 << 18; /* (19.2 MHz * 1760 ns) / 1e9 */
+	writel_relaxed(reg, c->cprh_base + CPR4_REG_MARGIN_TEMP_CORE_TIMERS);
+
+	/* Configure CPRh controller base voltage (400mV), step (4mV), switch delay, and OSM iface */
+	reg = readl_relaxed(c->cprh_base + CPRH_REG_CTL);
+	reg &= ~(GENMASK(10, 1) | GENMASK(24, 17) | GENMASK(28, 25));
+	reg |= (100 << CPRH_CTL_BASE_VOLT_SHIFT) |
+	       (5 << CPRH_CTL_MODE_SWITCH_DELAY_SHIFT) |
+	       (4 << CPRH_CTL_VOLT_MULT_SHIFT) |
+	       CPRH_CTL_OSM_ENABLED;
+	writel_relaxed(reg, c->cprh_base + CPRH_REG_CTL);
+
+	/* Enable SAW4 AVS hardware before CPRh+OSM start requesting corner voltages */
+	if (c->saw_base) {
+		writel_relaxed(0x4580458, c->saw_base + SAW4_AVS_LIMIT);
+		writel_relaxed(0x1010031, c->saw_base + SAW4_AVS_CTL);
+		mb();
+	}
+
+	cpr_ctl = readl_relaxed(c->cprh_base + CPR3_REG_CPR_CTL);
+	cpr_ctl |= CPR3_CPR_CTL_LOOP_EN;
+	writel_relaxed(cpr_ctl, c->cprh_base + CPR3_REG_CPR_CTL);
+	mb();
+
+	pr_info("cluster%d CPRh initialized (%d corners, open-loop [%u..%u] uV, apm_thr=%u)\n",
+		c->cluster_id, n_corners, c->open_loop_uv[0],
+		c->open_loop_uv[n_corners - 1], c->apm_threshold_vc);
+}
+
+static inline u32 osm_ns_to_ticks(u32 ns)
+{
+	/* At 200 MHz OSM clock: 1 tick = 5 ns */
+	return min_t(u32, 0xffff, DIV_ROUND_UP(ns, 5));
+}
+
+static void osm_scm_write_checked(struct osm_cluster_data *c, u32 reg_off,
+				  u32 val, const char *tag)
+{
+	int ret = qcom_scm_io_writel(c->osm_pbase + reg_off, val);
+
+	if (ret)
+		pr_warn("cluster%d scm_io_write %s (0x%x=0x%x) failed: %d\n",
+			c->cluster_id, tag, reg_off, val, ret);
+}
+
+static void program_cluster_mem_acc(struct osm_cluster_data *c)
+{
+	u32 curr_level = c->lut[0].spare_data;
+	u32 mem_acc_level_map[3] = { 0, 0, 0 };
+	u32 threshold_vc[4];
+	int i, j = 0;
+
+	if (!qcom_scm_is_available())
+		return;
+
+	for (i = 0; i < c->num_entries && j < 3; i++) {
+		if (c->lut[i].spare_data != curr_level) {
+			mem_acc_level_map[j++] =
+				c->lut[i].vc > 0 ? c->lut[i].vc - 1 : 0;
+			curr_level = c->lut[i].spare_data;
+		}
+	}
+
+	threshold_vc[0] = mem_acc_level_map[0];
+	threshold_vc[1] = mem_acc_level_map[0] + 1;
+	threshold_vc[2] = mem_acc_level_map[1];
+	threshold_vc[3] = mem_acc_level_map[1] + 1;
+
+	osm_scm_write_checked(c, OSM_SEQ_REG(55), threshold_vc[0], "mem_acc_t0");
+	osm_scm_write_checked(c, OSM_SEQ_REG(56), threshold_vc[1], "mem_acc_t1");
+	osm_scm_write_checked(c, OSM_SEQ_REG(57), threshold_vc[2], "mem_acc_t2");
+	osm_scm_write_checked(c, OSM_SEQ_REG(58), threshold_vc[3], "mem_acc_t3");
+
+	for (i = 0; i < c->num_entries; i++) {
+		if (threshold_vc[3] == c->lut[i].vc) {
+			osm_scm_write_checked(c, OSM_SEQ_REG(32),
+					      c->lut[i].freq_data & GENMASK(7, 0),
+					      "mem_acc_lval");
+			break;
+		}
+	}
+}
+
+static void init_cluster_osm(struct osm_cluster_data *c)
+{
+	void __iomem *base = c->osm_base;
+	int i, last = c->num_entries - 1;
+	u32 off, enabled;
+	u32 pll_wait, safe_wait, dext_wait, unstall, rel_wait;
+	u32 cyc0, cyc1, cpr_sts;
+	u32 saw_avs = 0, saw_lim = 0, saw_pmic = 0;
+
+	enabled = readl_relaxed(base + OSM_ENABLE_REG);
+	if (enabled & BIT(0)) {
+		pr_info("cluster%d OSM already enabled by bootloader/TZ\n",
+			c->cluster_id);
+		return;
+	}
+
+	/* Enable cycle counter using XO edge with 200MHz/19.2MHz = 10 ratio */
+	writel_relaxed(BIT(8) | ((10 - 1) << 1) | BIT(0),
+		       base + OSM_CYCLE_COUNTER_CTRL_REG);
+
+	/* Populate 40-row OSM hardware LUT */
+	for (i = 0; i < OSM_TABLE_SIZE; i++) {
+		int idx = min(i, last);
+		u32 vc = c->lut[idx].vc;
+		u32 mv = c->open_loop_uv[vc] / 1000;
+
+		off = i * OSM_REG_SIZE;
+		writel_relaxed(i, base + OSM_INDEX_REG + off);
+		writel_relaxed(c->lut[idx].freq_data, base + OSM_FREQ_REG + off);
+		writel_relaxed(((vc & 0x3f) << 16) | (mv & 0xfff),
+			       base + OSM_VOLT_REG + off);
+		writel_relaxed(c->lut[idx].override_data, base + OSM_OVERRIDE_REG + off);
+		writel_relaxed(c->lut[idx].spare_data, base + OSM_SPARE_REG + off);
+	}
+
+	/* Policies matching Qualcomm sdm660.dtsi */
+	writel_relaxed((osm_ns_to_ticks(1000) << 16) | osm_ns_to_ticks(1000),
+		       base + OSM_SPM_CC_HYSTERESIS);
+	writel_relaxed(0, base + OSM_CC_ZERO_BEHAV_CTRL);
+	writel_relaxed(0, base + OSM_SPM_CORE_RET_MAPPING);
+	writel_relaxed(0, base + OSM_SPM_CC_DCVS_DISABLE);
+
+	writel_relaxed((osm_ns_to_ticks(327675) << 16) | osm_ns_to_ticks(327675),
+		       base + OSM_LLM_FREQ_VOTE_HYSTERESIS);
+	writel_relaxed(0, base + OSM_LLM_INTF_DCVS_DISABLE);
+	writel_relaxed((osm_ns_to_ticks(327675) << 16) | osm_ns_to_ticks(327675),
+		       base + OSM_LLM_VOLT_VOTE_HYSTERESIS);
+
+	/* Droop and Boost FSM timers matching clk-cpu-osm.c (200 MHz OSM clk) */
+	pll_wait = osm_ns_to_ticks(10000);
+	safe_wait = osm_ns_to_ticks(5000);
+	dext_wait = osm_ns_to_ticks(1000);
+	unstall = osm_ns_to_ticks(500);
+	rel_wait = osm_ns_to_ticks(250);
+
+	writel_relaxed((safe_wait << 16) | pll_wait, base + OSM_CC_BOOST_TIMER_REG0);
+	writel_relaxed((pll_wait << 16) | pll_wait, base + OSM_CC_BOOST_TIMER_REG1);
+	writel_relaxed(dext_wait, base + OSM_CC_BOOST_TIMER_REG2);
+
+	writel_relaxed((safe_wait << 16) | pll_wait, base + OSM_DCVS_BOOST_TIMER_REG0);
+	writel_relaxed((pll_wait << 16) | pll_wait, base + OSM_DCVS_BOOST_TIMER_REG1);
+	writel_relaxed(dext_wait, base + OSM_DCVS_BOOST_TIMER_REG2);
+
+	writel_relaxed((safe_wait << 16) | pll_wait, base + OSM_PS_BOOST_TIMER_REG0);
+	writel_relaxed((pll_wait << 16) | pll_wait, base + OSM_PS_BOOST_TIMER_REG1);
+	writel_relaxed(dext_wait, base + OSM_PS_BOOST_TIMER_REG2);
+
+	writel_relaxed(0x5, base + OSM_BOOST_PROG_SYNC_DELAY_REG);
+
+	writel_relaxed(1, base + OSM_DROOP_PROG_SYNC_DELAY_REG);
+	writel_relaxed(osm_ns_to_ticks(5), base + OSM_DROOP_RELEASE_TIMER_CTRL);
+	writel_relaxed(unstall, base + OSM_DCVS_DROOP_TIMER_CTRL);
+	writel_relaxed((unstall << 16) | unstall, base + OSM_DROOP_UNSTALL_TIMER_CTRL_REG);
+	writel_relaxed((rel_wait << 16) | rel_wait, base + OSM_DROOP_WAIT_TO_RELEASE_TIMER0);
+	writel_relaxed(BIT(31) | (0x2 << 16) | 0x8, base + OSM_DROOP_CTRL_REG);
+	writel_relaxed(BIT(0), base + OSM_PLL_SW_OVERRIDE_EN);
+
+	/* CC boost, PS boost, DCVS boost, PC/RET, WFx & DCVS droop FSM enable */
+	writel_relaxed(BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(4) | BIT(5),
+		       base + OSM_PDN_FSM_CTRL_REG);
+
+	program_cluster_mem_acc(c);
+
+	/* Program APM threshold & crossover virtual corners */
+	if (c->apm_threshold_vc) {
+		writel_relaxed(c->apm_threshold_vc, base + OSM_SEQ_REG1_OFFSET);
+		if (qcom_scm_is_available()) {
+			osm_scm_write_checked(c, OSM_SEQ_REG(72),
+					      c->apm_crossover_vc, "apm_xover");
+			osm_scm_write_checked(c, OSM_SEQ_REG(15),
+					      c->apm_threshold_vc, "apm_thr");
+			osm_scm_write_checked(c, OSM_SEQ_REG(31),
+					      c->apm_threshold_pre_vc, "apm_pre");
+			osm_scm_write_checked(c, OSM_SEQ_REG(76),
+					      0x39 | (c->apm_threshold_vc << 6),
+					      "apm_cfg");
+		}
+	}
+
+	/* Ensure index 0 (safe 300 MHz aux clock) before enabling OSM */
+	writel_relaxed(0, base + OSM_DCVS_PERF_STATE_DESIRED_REG);
+	mb();
+	udelay(5);
+	writel_relaxed(1, base + OSM_ENABLE_REG);
+	mb();
+	udelay(5);
+
+	cyc0 = readl_relaxed(base + OSM_CYCLE_COUNTER_STATUS_REG);
+	udelay(200);
+	cyc1 = readl_relaxed(base + OSM_CYCLE_COUNTER_STATUS_REG);
+	cpr_sts = readl_relaxed(c->cprh_base + CPRH_REG_STATUS);
+	if (c->saw_base) {
+		saw_avs = readl_relaxed(c->saw_base + SAW4_AVS_CTL);
+		saw_lim = readl_relaxed(c->saw_base + SAW4_AVS_LIMIT);
+		saw_pmic = readl_relaxed(c->saw_base + SAW4_PMIC_STS);
+	}
+
+	pr_info("cluster%d OSM enabled (%u - %u MHz) idx=0 dcyc=%u cpr_sts=0x%x saw(avs=0x%x lim=0x%x pmic=0x%x)\n",
+		c->cluster_id, c->lut[0].freq_hz / 1000000,
+		c->lut[last].freq_hz / 1000000,
+		cyc1 - cyc0, cpr_sts, saw_avs, saw_lim, saw_pmic);
+}
+
+static int sdm660_osm_cpufreq_target_index(struct cpufreq_policy *policy,
+					   unsigned int index)
+{
+	struct osm_cluster_data *c = policy->driver_data;
+
+	if (!c || index >= c->num_entries)
+		return -EINVAL;
+
+	writel_relaxed(index, c->osm_base + OSM_DCVS_PERF_STATE_DESIRED_REG);
+	/* Ensure frequency request reaches OSM before returning */
+	wmb();
+	return 0;
+}
+
+static unsigned int sdm660_osm_cpufreq_get(unsigned int cpu)
+{
+	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(cpu);
+	struct osm_cluster_data *c;
+	u32 idx;
+
+	if (!policy)
+		return 0;
+
+	c = policy->driver_data;
+	idx = readl_relaxed(c->osm_base + OSM_DCVS_PERF_STATE_DESIRED_REG);
+	if (idx >= c->num_entries)
+		return c->lut[0].freq_hz / 1000;
+
+	return c->lut[idx].freq_hz / 1000;
+}
+
+static int sdm660_osm_cpufreq_init(struct cpufreq_policy *policy)
+{
+	u64 mpidr = cpu_logical_map(policy->cpu);
+	int cluster_id = MPIDR_AFFINITY_LEVEL(mpidr, 1) ? 1 : 0;
+	struct osm_cluster_data *c = &osm_clusters[cluster_id];
+	struct device *cpu_dev = get_cpu_device(policy->cpu);
+	int i, ret;
+
+	if (!c->osm_base || !c->freq_table)
+		return -ENODEV;
+
+	cpumask_copy(policy->cpus, &c->cpus);
+	policy->driver_data = c;
+	policy->freq_table = c->freq_table;
+	policy->cpuinfo.transition_latency = 50000;
+	policy->dvfs_possible_from_any_cpu = true;
+	c->policy = policy;
+
+	if (cpu_dev) {
+		for (i = 0; i < c->num_entries; i++)
+			dev_pm_opp_add(cpu_dev, c->lut[i].freq_hz,
+				       c->open_loop_uv[i]);
+		ret = dev_pm_opp_set_sharing_cpus(cpu_dev, policy->cpus);
+		if (ret)
+			dev_warn(cpu_dev, "failed to share OPPs: %d\n", ret);
+	}
+
+	return 0;
+}
+
+static void sdm660_osm_cpufreq_exit(struct cpufreq_policy *policy)
+{
+	struct device *cpu_dev = get_cpu_device(policy->cpu);
+
+	if (cpu_dev)
+		dev_pm_opp_remove_all_dynamic(cpu_dev);
+}
+
+static struct cpufreq_driver sdm660_osm_cpufreq_driver = {
+	.name		= "qcom-osm-sdm660",
+	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK |
+			  CPUFREQ_IS_COOLING_DEV,
+	.verify		= cpufreq_generic_frequency_table_verify,
+	.target_index	= sdm660_osm_cpufreq_target_index,
+	.get		= sdm660_osm_cpufreq_get,
+	.init		= sdm660_osm_cpufreq_init,
+	.exit		= sdm660_osm_cpufreq_exit,
+	.attr		= cpufreq_generic_attr,
+};
+
+static int enable_osm_clock(struct platform_device *pdev,
+			    void __iomem *apcs_common)
+{
+	struct clk *aux_clk, *rbcpr_clk;
+	u32 cfg, cmd;
+	int i, ret;
+
+	aux_clk = devm_clk_get_optional(&pdev->dev, "aux");
+	if (IS_ERR(aux_clk))
+		return PTR_ERR(aux_clk);
+	if (aux_clk) {
+		clk_set_rate(aux_clk, 300000000);
+		ret = clk_prepare_enable(aux_clk);
+		if (ret)
+			return ret;
+	}
+
+	rbcpr_clk = devm_clk_get_optional(&pdev->dev, "rbcpr");
+	if (IS_ERR(rbcpr_clk))
+		return PTR_ERR(rbcpr_clk);
+	if (rbcpr_clk) {
+		clk_set_rate(rbcpr_clk, 19200000);
+		ret = clk_prepare_enable(rbcpr_clk);
+		if (ret)
+			return ret;
+	}
+
+	/* Ensure APCS osm_clk_src runs at 200 MHz from hmss_gpll0_clk_src */
+	cfg = readl_relaxed(apcs_common + APCS_OSM_CFG_RCGR);
+	if (!(cfg & GENMASK(10, 8))) {
+		writel_relaxed(0x102, apcs_common + APCS_OSM_CFG_RCGR);
+		writel_relaxed(0x1, apcs_common + APCS_OSM_CMD_RCGR);
+		for (i = 0; i < 100; i++) {
+			cmd = readl_relaxed(apcs_common + APCS_OSM_CMD_RCGR);
+			if (!(cmd & BIT(0)))
+				break;
+			udelay(1);
+		}
+	}
+	dev_info(&pdev->dev, "APCS OSM CFG_RCGR: 0x%x -> 0x%x\n",
+		 cfg, readl_relaxed(apcs_common + APCS_OSM_CFG_RCGR));
+
+	return 0;
+}
+
+static void __iomem *osm_ioremap_byname(struct platform_device *pdev,
+					const char *name,
+					phys_addr_t *pbase)
+{
+	struct resource *res;
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+	if (!res)
+		return NULL;
+	if (pbase)
+		*pbase = res->start;
+	return devm_ioremap(&pdev->dev, res->start, resource_size(res));
+}
+
+static int sdm660_osm_cpufreq_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	phys_addr_t osm_phys = 0;
+	void __iomem *osm_base, *apcs_common, *efuse, *cprh_pwr, *cprh_perf;
+	u32 speedbin;
+	int cpu, i, j, ret;
+
+	osm_base = osm_ioremap_byname(pdev, "osm", &osm_phys);
+	apcs_common = osm_ioremap_byname(pdev, "apcs", NULL);
+	cprh_pwr = osm_ioremap_byname(pdev, "cprh-pwr", NULL);
+	cprh_perf = osm_ioremap_byname(pdev, "cprh-perf", NULL);
+	efuse = osm_ioremap_byname(pdev, "efuse", NULL);
+	if (!osm_base || !apcs_common || !cprh_pwr || !cprh_perf || !efuse)
+		return -ENODEV;
+
+	ret = enable_osm_clock(pdev, apcs_common);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to enable OSM clocks\n");
+
+	speedbin = (readl_relaxed(efuse + 0x130) >> 29) & 0x7;
+	dev_info(dev, "SDM660 speedbin=%u\n", speedbin);
+
+	/* Cluster 0: PWR (MPIDR aff1 == 0) */
+	osm_clusters[0].cluster_id = 0;
+	osm_clusters[0].osm_pbase = osm_phys;
+	osm_clusters[0].osm_base = osm_base;
+	osm_clusters[0].cprh_base = cprh_pwr;
+	osm_clusters[0].saw_base = devm_ioremap(dev, 0x17912000, 0x1000);
+	if (speedbin == 3) {
+		osm_clusters[0].lut = pwrcl_lut_bin3;
+		osm_clusters[0].num_entries = ARRAY_SIZE(pwrcl_lut_bin3);
+	} else {
+		osm_clusters[0].lut = pwrcl_lut_bin014;
+		osm_clusters[0].num_entries = ARRAY_SIZE(pwrcl_lut_bin014);
+	}
+
+	/* Cluster 1: PERF (MPIDR aff1 == 1) */
+	osm_clusters[1].cluster_id = 1;
+	osm_clusters[1].osm_pbase = osm_phys + OSM_CLUSTER_OFFSET;
+	osm_clusters[1].osm_base = osm_base + OSM_CLUSTER_OFFSET;
+	osm_clusters[1].cprh_base = cprh_perf;
+	osm_clusters[1].saw_base = devm_ioremap(dev, 0x17812000, 0x1000);
+	switch (speedbin) {
+	case 0:
+		osm_clusters[1].lut = perfcl_lut_bin0;
+		osm_clusters[1].num_entries = ARRAY_SIZE(perfcl_lut_bin0);
+		break;
+	case 3:
+		osm_clusters[1].lut = perfcl_lut_bin3;
+		osm_clusters[1].num_entries = ARRAY_SIZE(perfcl_lut_bin3);
+		break;
+	case 4:
+		osm_clusters[1].lut = perfcl_lut_bin4;
+		osm_clusters[1].num_entries = ARRAY_SIZE(perfcl_lut_bin4);
+		break;
+	default:
+		osm_clusters[1].lut = perfcl_lut_bin1;
+		osm_clusters[1].num_entries = ARRAY_SIZE(perfcl_lut_bin1);
+		break;
+	}
+
+	for (i = 0; i < 2; i++) {
+		struct osm_cluster_data *c = &osm_clusters[i];
+
+		cpumask_clear(&c->cpus);
+		c->freq_table = devm_kcalloc(dev, c->num_entries + 1,
+					     sizeof(*c->freq_table),
+					     GFP_KERNEL);
+		if (!c->freq_table)
+			return -ENOMEM;
+
+		for (j = 0; j < c->num_entries; j++)
+			c->freq_table[j].frequency = c->lut[j].freq_hz / 1000;
+		c->freq_table[j].frequency = CPUFREQ_TABLE_END;
+
+		init_cluster_cprh(c, efuse, speedbin);
+		init_cluster_osm(c);
+	}
+
+	for_each_possible_cpu(cpu) {
+		int cid = MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1) ? 1 : 0;
+
+		cpumask_set_cpu(cpu, &osm_clusters[cid].cpus);
+	}
+
+	ret = cpufreq_register_driver(&sdm660_osm_cpufreq_driver);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to register cpufreq\n");
+
+	return 0;
+}
+
+static const struct of_device_id sdm660_osm_of_match[] = {
+	{ .compatible = "qcom,sdm660-osm-cpufreq" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, sdm660_osm_of_match);
+
+static struct platform_driver sdm660_osm_cpufreq_plat = {
+	.driver = {
+		.name = "qcom-osm-sdm660-cpufreq",
+		.of_match_table = sdm660_osm_of_match,
+	},
+	.probe = sdm660_osm_cpufreq_probe,
+};
+builtin_platform_driver(sdm660_osm_cpufreq_plat);

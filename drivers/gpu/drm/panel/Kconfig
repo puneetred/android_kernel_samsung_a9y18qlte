@@ -658,6 +658,15 @@ config DRM_PANEL_SAMSUNG_S6E3FA7
 	  Say Y here if you want to enable support for the Samsung S6E3FA7
 	  1920x2220 panel.
 
+config DRM_PANEL_SAMSUNG_AMS628RF01
+	tristate "Samsung S6E3FA7 AMS628RF01 command mode panel driver"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here to enable support for the Samsung Galaxy A9 (2018)
+	  S6E3FA7 AMS628RF01 1080x2220 command-mode AMOLED panel.
+
 config DRM_PANEL_SAMSUNG_S6D16D0
 	tristate "Samsung S6D16D0 DSI video mode panel"
 	depends on OF

@@ -743,6 +743,8 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	if (!qcom)
 		return -ENOMEM;
 
+	pr_emerg(">>> [DWC3-QCOM] Probing Qualcomm DWC3 glue for %s... <<<\n", dev_name(dev));
+
 	platform_set_drvdata(pdev, qcom);
 	qcom->dev = &pdev->dev;
 
@@ -823,6 +825,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	pm_runtime_enable(dev);
 	pm_runtime_forbid(dev);
 
+	pr_emerg(">>> [DWC3-QCOM] Successfully probed Qualcomm DWC3 (%s)! <<<\n", dev_name(dev));
 	return 0;
 
 interconnect_exit:

@@ -1106,6 +1106,9 @@ static void dwc3_core_setup_global_control(struct dwc3 *dwc)
 	if (DWC3_VER_IS_PRIOR(DWC3, 190A))
 		reg |= DWC3_GCTL_U2RSTECN;
 
+	if (device_property_read_bool(dwc->dev, "snps,disable-clk-gating"))
+		reg |= DWC3_GCTL_DSBLCLKGTNG;
+
 	dwc3_writel(dwc->regs, DWC3_GCTL, reg);
 }
 
@@ -2181,6 +2184,8 @@ static int dwc3_probe(struct platform_device *pdev)
 	struct dwc3		*dwc;
 	int			ret;
 
+	pr_emerg(">>> [DWC3-CORE] dwc3_probe start for %s... <<<\n", dev_name(dev));
+
 	dwc = devm_kzalloc(dev, sizeof(*dwc), GFP_KERNEL);
 	if (!dwc)
 		return -ENOMEM;
@@ -2261,7 +2266,13 @@ static int dwc3_probe(struct platform_device *pdev)
 
 	if (!dev_is_pci(dwc->sysdev) &&
 	    DWC3_GHWPARAMS0_AWIDTH(dwc->hwparams.hwparams0) == 64) {
-		ret = dma_set_mask_and_coherent(dwc->sysdev, DMA_BIT_MASK(64));
+		if (of_machine_is_compatible("qcom,sdm660")) {
+			ret = dma_set_mask_and_coherent(dwc->sysdev, DMA_BIT_MASK(32));
+			pr_emerg(">>> [DWC3-CORE] sdm660 DMA32 mask ret=%d (awidth=%d) <<<\n",
+				 ret, DWC3_GHWPARAMS0_AWIDTH(dwc->hwparams.hwparams0));
+		} else {
+			ret = dma_set_mask_and_coherent(dwc->sysdev, DMA_BIT_MASK(64));
+		}
 		if (ret)
 			goto err_disable_clks;
 	}
@@ -2325,6 +2336,7 @@ static int dwc3_probe(struct platform_device *pdev)
 
 	dma_set_max_seg_size(dev, UINT_MAX);
 
+	pr_emerg(">>> [DWC3-CORE] dwc3_probe SUCCESS for %s! <<<\n", dev_name(dev));
 	return 0;
 
 err_exit_debugfs:

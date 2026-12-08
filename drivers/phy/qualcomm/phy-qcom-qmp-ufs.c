@@ -348,6 +348,15 @@ static const struct qmp_phy_init_tbl sm6115_ufsphy_pcs[] = {
 	QMP_PHY_INIT_CFG(QPHY_V2_PCS_UFS_RX_MIN_HIBERN8_TIME, 0x9a), /* 8 us */
 };
 
+static const struct qmp_phy_init_tbl sdm660_ufsphy_pcs[] = {
+	QMP_PHY_INIT_CFG(QPHY_V2_PCS_UFS_RX_PWM_GEAR_BAND, 0x15),
+	QMP_PHY_INIT_CFG(QPHY_V2_PCS_UFS_RX_SIGDET_CTRL2, 0x6c),
+	QMP_PHY_INIT_CFG(QPHY_V2_PCS_UFS_TX_LARGE_AMP_DRV_LVL, 0x0a),
+	QMP_PHY_INIT_CFG(QPHY_V2_PCS_UFS_TX_SMALL_AMP_DRV_LVL, 0x02),
+	QMP_PHY_INIT_CFG(QPHY_V2_PCS_UFS_RX_MIN_STALL_NOCONFIG_TIME_CAP, 0x28),
+	QMP_PHY_INIT_CFG(QPHY_V2_PCS_UFS_RX_SYM_RESYNC_CTRL, 0x03),
+};
+
 static const struct qmp_phy_init_tbl sdm845_ufsphy_serdes[] = {
 	QMP_PHY_INIT_CFG(QSERDES_V3_COM_SYS_CLK_CTRL, 0x02),
 	QMP_PHY_INIT_CFG(QSERDES_V3_COM_BIAS_EN_CLKBUFLR_EN, 0x04),
@@ -1246,6 +1255,33 @@ static const struct qmp_phy_cfg sm6115_ufsphy_cfg = {
 	.no_pcs_sw_reset	= true,
 };
 
+static const struct qmp_phy_cfg sdm660_ufsphy_cfg = {
+	.lanes			= 1,
+
+	.offsets		= &qmp_ufs_offsets,
+	.max_supported_gear	= UFS_HS_G3,
+
+	.tbls = {
+		.serdes		= sm6115_ufsphy_serdes,
+		.serdes_num	= ARRAY_SIZE(sm6115_ufsphy_serdes),
+		.tx		= sm6115_ufsphy_tx,
+		.tx_num		= ARRAY_SIZE(sm6115_ufsphy_tx),
+		.rx		= sm6115_ufsphy_rx,
+		.rx_num		= ARRAY_SIZE(sm6115_ufsphy_rx),
+		.pcs		= sdm660_ufsphy_pcs,
+		.pcs_num	= ARRAY_SIZE(sdm660_ufsphy_pcs),
+	},
+	.tbls_hs_b = {
+		.serdes		= sm6115_ufsphy_hs_b_serdes,
+		.serdes_num	= ARRAY_SIZE(sm6115_ufsphy_hs_b_serdes),
+	},
+	.vreg_list		= NULL,
+	.num_vregs		= 0,
+	.regs			= ufsphy_v2_regs_layout,
+
+	.no_pcs_sw_reset	= true,
+};
+
 static const struct qmp_phy_cfg sm7150_ufsphy_cfg = {
 	.lanes			= 1,
 
@@ -1626,7 +1662,8 @@ static int qmp_ufs_com_exit(struct qmp_ufs *qmp)
 {
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
 
-	reset_control_assert(qmp->ufs_reset);
+	if (qmp->ufs_reset)
+		reset_control_assert(qmp->ufs_reset);
 
 	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
 
@@ -1635,12 +1672,16 @@ static int qmp_ufs_com_exit(struct qmp_ufs *qmp)
 	return 0;
 }
 
+extern void qcom_sdm660_pet_watchdog(void);
+
 static int qmp_ufs_init(struct phy *phy)
 {
 	struct qmp_ufs *qmp = phy_get_drvdata(phy);
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
 	int ret;
-	dev_vdbg(qmp->dev, "Initializing QMP phy\n");
+	qcom_sdm660_pet_watchdog();
+	pr_emerg(">>> [UFS-PHY] qmp_ufs_init() start <<<\n");
+	mdelay(40);
 
 	if (cfg->no_pcs_sw_reset) {
 		/*
@@ -1650,8 +1691,8 @@ static int qmp_ufs_init(struct phy *phy)
 		 */
 		if (!qmp->ufs_reset) {
 			qmp->ufs_reset =
-				devm_reset_control_get_exclusive(qmp->dev,
-								 "ufsphy");
+				devm_reset_control_get_optional_exclusive(qmp->dev,
+									  "ufsphy");
 
 			if (IS_ERR(qmp->ufs_reset)) {
 				ret = PTR_ERR(qmp->ufs_reset);
@@ -1664,15 +1705,23 @@ static int qmp_ufs_init(struct phy *phy)
 			}
 		}
 
-		ret = reset_control_assert(qmp->ufs_reset);
-		if (ret)
-			return ret;
+		if (qmp->ufs_reset) {
+			pr_emerg(">>> [UFS-PHY] asserting ufsphy soft reset <<<\n");
+			ret = reset_control_assert(qmp->ufs_reset);
+			if (ret)
+				return ret;
+		}
 	}
 
 	ret = qmp_ufs_com_init(qmp);
-	if (ret)
+	if (ret) {
+		pr_emerg(">>> [UFS-PHY] qmp_ufs_com_init failed: %d <<<\n", ret);
 		return ret;
+	}
 
+	pr_emerg(">>> [UFS-PHY] qmp_ufs_init() success! <<<\n");
+	qcom_sdm660_pet_watchdog();
+	mdelay(40);
 	return 0;
 }
 
@@ -1685,16 +1734,26 @@ static int qmp_ufs_power_on(struct phy *phy)
 	unsigned int val;
 	int ret;
 
+	qcom_sdm660_pet_watchdog();
+	pr_emerg(">>> [UFS-PHY] qmp_ufs_power_on() start: programming registers... <<<\n");
+	mdelay(40);
+
 	qmp_ufs_init_registers(qmp, cfg);
 
-	ret = reset_control_deassert(qmp->ufs_reset);
-	if (ret)
-		return ret;
+	if (qmp->ufs_reset) {
+		pr_emerg(">>> [UFS-PHY] deasserting ufsphy soft reset <<<\n");
+		ret = reset_control_deassert(qmp->ufs_reset);
+		if (ret)
+			return ret;
+	}
 
 	/* Pull PHY out of reset state */
 	if (!cfg->no_pcs_sw_reset)
 		qphy_clrbits(pcs, cfg->regs[QPHY_SW_RESET], SW_RESET);
 
+	qcom_sdm660_pet_watchdog();
+	pr_emerg(">>> [UFS-PHY] starting SerDes... <<<\n");
+	mdelay(40);
 	/* start SerDes */
 	qphy_setbits(pcs, cfg->regs[QPHY_START_CTRL], SERDES_START);
 
@@ -1702,9 +1761,14 @@ static int qmp_ufs_power_on(struct phy *phy)
 	ret = readl_poll_timeout(status, val, (val & PCS_READY), 200,
 				 PHY_INIT_COMPLETE_TIMEOUT);
 	if (ret) {
+		pr_emerg(">>> [UFS-PHY] timed out waiting for PCS READY! status=0x%x <<<\n", val);
 		dev_err(qmp->dev, "phy initialization timed-out\n");
 		return ret;
 	}
+
+	qcom_sdm660_pet_watchdog();
+	pr_emerg(">>> [UFS-PHY] PCS READY locked! (status=0x%x) <<<\n", val);
+	mdelay(40);
 
 	return 0;
 }
@@ -2024,6 +2088,9 @@ static const struct of_device_id qmp_ufs_of_match_table[] = {
 	}, {
 		.compatible = "qcom,sc8280xp-qmp-ufs-phy",
 		.data = &sc8280xp_ufsphy_cfg,
+	}, {
+		.compatible = "qcom,sdm660-qmp-ufs-phy",
+		.data = &sdm660_ufsphy_cfg,
 	}, {
 		.compatible = "qcom,sdm845-qmp-ufs-phy",
 		.data = &sdm845_ufsphy_cfg,

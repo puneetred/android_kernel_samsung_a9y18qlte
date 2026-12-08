@@ -1439,6 +1439,11 @@ static int rpm_reg_probe(struct platform_device *pdev)
 	struct qcom_smd_rpm *rpm;
 	int ret;
 
+	struct device_node *deferred[32];
+	struct device_node *bob_node;
+	int num_deferred = 0;
+	int i;
+
 	rpm = dev_get_drvdata(pdev->dev.parent);
 	if (!rpm) {
 		dev_err(&pdev->dev, "Unable to retrieve handle to rpm\n");
@@ -1454,17 +1459,58 @@ static int rpm_reg_probe(struct platform_device *pdev)
 	if (!vreg_data)
 		return -ENODEV;
 
-	for_each_available_child_of_node_scoped(dev->of_node, node) {
+	/* Register bob first so downstream LDO supplies resolve cleanly */
+	bob_node = of_get_child_by_name(dev->of_node, "bob");
+	if (bob_node && of_device_is_available(bob_node)) {
 		vreg = devm_kzalloc(&pdev->dev, sizeof(*vreg), GFP_KERNEL);
-		if (!vreg)
+		if (!vreg) {
+			of_node_put(bob_node);
 			return -ENOMEM;
-
-		ret = rpm_regulator_init_vreg(vreg, dev, node, vreg_data);
+		}
+		ret = rpm_regulator_init_vreg(vreg, dev, bob_node, vreg_data);
+		of_node_put(bob_node);
 		if (ret < 0)
 			return ret;
+	} else {
+		of_node_put(bob_node);
 	}
 
-	return 0;
+	for_each_available_child_of_node_scoped(dev->of_node, node) {
+		if (of_node_name_eq(node, "bob"))
+			continue;
+
+		vreg = devm_kzalloc(&pdev->dev, sizeof(*vreg), GFP_KERNEL);
+		if (!vreg) {
+			ret = -ENOMEM;
+			goto put_deferred;
+		}
+
+		ret = rpm_regulator_init_vreg(vreg, dev, node, vreg_data);
+		if (ret == -EPROBE_DEFER && num_deferred < ARRAY_SIZE(deferred)) {
+			devm_kfree(&pdev->dev, vreg);
+			deferred[num_deferred++] = of_node_get(node);
+			continue;
+		}
+		if (ret < 0)
+			goto put_deferred;
+	}
+
+	for (i = 0; i < num_deferred; i++) {
+		vreg = devm_kzalloc(&pdev->dev, sizeof(*vreg), GFP_KERNEL);
+		if (!vreg) {
+			ret = -ENOMEM;
+			goto put_deferred;
+		}
+		ret = rpm_regulator_init_vreg(vreg, dev, deferred[i], vreg_data);
+		if (ret < 0)
+			goto put_deferred;
+	}
+
+	ret = 0;
+put_deferred:
+	for (i = 0; i < num_deferred; i++)
+		of_node_put(deferred[i]);
+	return ret;
 }
 
 static struct platform_driver rpm_reg_driver = {

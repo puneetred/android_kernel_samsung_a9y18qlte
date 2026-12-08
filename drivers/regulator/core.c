@@ -1414,8 +1414,11 @@ static int set_machine_constraints(struct regulator_dev *rdev)
 	 * direct control.
 	 */
 	if (!rdev->ena_pin && !ops->enable) {
-		if (rdev->supply_name && !rdev->supply)
+		if (rdev->supply_name && !rdev->supply) {
+			rdev_warn(rdev, "deferring constraints: no enable op/gpio, supply %s unresolved\n",
+				  rdev->supply_name);
 			return -EPROBE_DEFER;
+		}
 
 		if (rdev->supply)
 			rdev->constraints->always_on =
@@ -1429,8 +1432,13 @@ static int set_machine_constraints(struct regulator_dev *rdev)
 	 * supplying regulator.
 	 */
 	if (rdev->constraints->always_on || rdev->constraints->boot_on) {
-		if (rdev->supply_name && !rdev->supply)
+		if (rdev->supply_name && !rdev->supply) {
+			rdev_warn(rdev, "deferring constraints: always_on=%u boot_on=%u, supply %s unresolved\n",
+				  rdev->constraints->always_on,
+				  rdev->constraints->boot_on,
+				  rdev->supply_name);
 			return -EPROBE_DEFER;
+		}
 	}
 
 	ret = machine_constraints_voltage(rdev, rdev->constraints);
@@ -5829,8 +5837,9 @@ regulator_register(struct device *dev,
 		if (!ret)
 			ret = set_machine_constraints(rdev);
 		else
-			rdev_dbg(rdev, "unable to resolve supply early: %pe\n",
-				 ERR_PTR(ret));
+			rdev_warn(rdev, "unable to resolve supply %s early: %pe\n",
+				  rdev->supply_name ? rdev->supply_name : "(null)",
+				  ERR_PTR(ret));
 	}
 	if (ret < 0)
 		goto wash;

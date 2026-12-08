@@ -133,8 +133,24 @@
 #define MAX_SUPPORTED_BUTTON_NUM		8
 
 #define CHIP_ON_DELAY				15 // ms
-#define FIRMWARE_ON_DELAY			40 // ms
+#define FIRMWARE_ON_DELAY			150 // ms (150ms for ZT7548/BT532)
 
+/* Mode 0: 6-byte coordinate record (used by Samsung ZT7548 / BT532) */
+struct point_coord_mode0 {
+	__le16	x;
+	__le16	y;
+	u8	width;
+	u8	sub_status;
+};
+
+struct touch_event_mode0 {
+	__le16	status;
+	u8	finger_mask;
+	u8	time_stamp;
+	struct point_coord_mode0 point_coord[MAX_SUPPORTED_FINGER_NUM];
+};
+
+/* Mode 2: 8-byte coordinate record */
 struct point_coord {
 	__le16	x;
 	__le16	y;
@@ -400,35 +416,37 @@ static int zinitix_send_power_on_sequence(struct bt541_ts_data *bt541)
 	return 0;
 }
 
-static void zinitix_report_finger(struct bt541_ts_data *bt541, int slot,
-				  const struct point_coord *p)
+static void zinitix_report_finger_coords(struct bt541_ts_data *bt541, int slot,
+					u16 x, u16 y, u8 width, u8 sub_status)
 {
-	u16 x, y;
-
-	if (unlikely(!(p->sub_status &
+	if (unlikely(!(sub_status &
 		       (SUB_BIT_UP | SUB_BIT_DOWN | SUB_BIT_MOVE)))) {
 		dev_dbg(&bt541->client->dev, "unknown finger event %#02x\n",
-			p->sub_status);
+			sub_status);
 		return;
 	}
 
-	x = le16_to_cpu(p->x);
-	y = le16_to_cpu(p->y);
-
 	input_mt_slot(bt541->input_dev, slot);
 	if (input_mt_report_slot_state(bt541->input_dev, MT_TOOL_FINGER,
-				       !(p->sub_status & SUB_BIT_UP))) {
+				       !(sub_status & SUB_BIT_UP))) {
 		touchscreen_report_pos(bt541->input_dev,
 				       &bt541->prop, x, y, true);
 		input_report_abs(bt541->input_dev,
-				 ABS_MT_TOUCH_MAJOR, p->width);
+				 ABS_MT_TOUCH_MAJOR, width);
 		dev_dbg(&bt541->client->dev, "finger %d %s (%u, %u)\n",
-			slot, p->sub_status & SUB_BIT_DOWN ? "down" : "move",
+			slot, sub_status & SUB_BIT_DOWN ? "down" : "move",
 			x, y);
 	} else {
 		dev_dbg(&bt541->client->dev, "finger %d up (%u, %u)\n",
 			slot, x, y);
 	}
+}
+
+static void zinitix_report_finger(struct bt541_ts_data *bt541, int slot,
+				  const struct point_coord *p)
+{
+	zinitix_report_finger_coords(bt541, slot, le16_to_cpu(p->x),
+				     le16_to_cpu(p->y), p->width, p->sub_status);
 }
 
 static void zinitix_report_keys(struct bt541_ts_data *bt541, u16 icon_events)
@@ -444,39 +462,88 @@ static irqreturn_t zinitix_ts_irq_handler(int irq, void *bt541_handler)
 {
 	struct bt541_ts_data *bt541 = bt541_handler;
 	struct i2c_client *client = bt541->client;
-	struct touch_event touch_event;
-	unsigned long finger_mask;
 	__le16 icon_events;
 	int error;
 	int i;
 
-	memset(&touch_event, 0, sizeof(struct touch_event));
+	if (bt541->zinitix_mode == 0) {
+		struct touch_event_mode0 ev0;
+		u16 status0;
 
-	error = zinitix_read_data(bt541->client, ZINITIX_POINT_STATUS_REG,
-				  &touch_event, sizeof(struct touch_event));
-	if (error) {
-		dev_err(&client->dev, "Failed to read in touchpoint struct\n");
-		goto out;
-	}
-
-	if (le16_to_cpu(touch_event.status) & BIT_ICON_EVENT) {
-		error = zinitix_read_data(bt541->client, bt541->icon_status_reg,
-					  &icon_events, sizeof(icon_events));
+		memset(&ev0, 0, sizeof(ev0));
+		error = zinitix_read_data(bt541->client, ZINITIX_POINT_STATUS_REG,
+					  &ev0, sizeof(ev0));
 		if (error) {
-			dev_err(&client->dev, "Failed to read icon events\n");
+			dev_err(&client->dev,
+				"Failed to read mode0 touchpoint struct\n");
 			goto out;
 		}
 
-		zinitix_report_keys(bt541, le16_to_cpu(icon_events));
-	}
+		status0 = le16_to_cpu(ev0.status);
+		if (status0 & BIT_ICON_EVENT) {
+			error = zinitix_read_data(bt541->client,
+						  bt541->icon_status_reg,
+						  &icon_events,
+						  sizeof(icon_events));
+			if (error) {
+				dev_err(&client->dev,
+					"Failed to read icon events\n");
+				goto out;
+			}
+			zinitix_report_keys(bt541, le16_to_cpu(icon_events));
+		}
 
-	finger_mask = touch_event.finger_mask;
-	for_each_set_bit(i, &finger_mask, MAX_SUPPORTED_FINGER_NUM) {
-		const struct point_coord *p = &touch_event.point_coord[i];
+		if (status0 & BIT_PT_EXIST) {
+			for (i = 0; i < MAX_SUPPORTED_FINGER_NUM; i++) {
+				const struct point_coord_mode0 *p0 =
+					&ev0.point_coord[i];
 
-		/* Only process contacts that are actually reported */
-		if (p->sub_status & SUB_BIT_EXIST)
-			zinitix_report_finger(bt541, i, p);
+				if (p0->sub_status & (SUB_BIT_EXIST | SUB_BIT_UP))
+					zinitix_report_finger_coords(bt541, i,
+								     le16_to_cpu(p0->x),
+								     le16_to_cpu(p0->y),
+								     p0->width,
+								     p0->sub_status);
+			}
+		}
+	} else {
+		struct touch_event touch_event;
+		unsigned long finger_mask;
+
+		memset(&touch_event, 0, sizeof(struct touch_event));
+
+		error = zinitix_read_data(bt541->client,
+					  ZINITIX_POINT_STATUS_REG,
+					  &touch_event,
+					  sizeof(struct touch_event));
+		if (error) {
+			dev_err(&client->dev,
+				"Failed to read in touchpoint struct\n");
+			goto out;
+		}
+
+		if (le16_to_cpu(touch_event.status) & BIT_ICON_EVENT) {
+			error = zinitix_read_data(bt541->client,
+						  bt541->icon_status_reg,
+						  &icon_events,
+						  sizeof(icon_events));
+			if (error) {
+				dev_err(&client->dev,
+					"Failed to read icon events\n");
+				goto out;
+			}
+
+			zinitix_report_keys(bt541, le16_to_cpu(icon_events));
+		}
+
+		finger_mask = touch_event.finger_mask;
+		for_each_set_bit(i, &finger_mask, MAX_SUPPORTED_FINGER_NUM) {
+			const struct point_coord *p = &touch_event.point_coord[i];
+
+			/* Only process contacts that are actually reported */
+			if (p->sub_status & SUB_BIT_EXIST)
+				zinitix_report_finger(bt541, i, p);
+		}
 	}
 
 	input_mt_sync_frame(bt541->input_dev);
@@ -684,13 +751,13 @@ static int zinitix_ts_probe(struct i2c_client *client)
 		bt541->zinitix_mode = DEFAULT_TOUCH_POINT_MODE;
 	}
 
-	if (bt541->zinitix_mode != 2) {
+	if (bt541->zinitix_mode != 0 && bt541->zinitix_mode != 2) {
 		/*
-		 * If there are devices that don't support mode 2, support
-		 * for other modes (0, 1) will be needed.
+		 * Mode 0: Samsung ZT7548 / BT532 (6-byte point coords, no minor_width/angle)
+		 * Mode 2: Modern format with minor_width and angle padding
 		 */
 		dev_err(&client->dev,
-			"Malformed zinitix,mode property, must be 2 (supplied: %d)\n",
+			"Malformed zinitix,mode property, must be 0 or 2 (supplied: %d)\n",
 			bt541->zinitix_mode);
 		return -EINVAL;
 	}
@@ -742,6 +809,8 @@ static const struct of_device_id zinitix_of_match[] = {
 	{ .compatible = "zinitix,bt432" },
 	{ .compatible = "zinitix,bt531" },
 	{ .compatible = "zinitix,bt532" },
+	{ .compatible = "zinitix,bt532_ts_device" },
+	{ .compatible = "zinitix,zt7548" },
 	{ .compatible = "zinitix,bt538" },
 	{ .compatible = "zinitix,bt541" },
 	{ .compatible = "zinitix,bt548" },

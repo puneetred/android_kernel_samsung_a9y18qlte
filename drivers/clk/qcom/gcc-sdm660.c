@@ -994,7 +994,7 @@ static struct clk_rcg2 usb3_phy_aux_clk_src = {
 
 static struct clk_branch gcc_aggre2_ufs_axi_clk = {
 	.halt_reg = 0x75034,
-	.halt_check = BRANCH_HALT,
+	.halt_check = BRANCH_HALT_SKIP,
 	.clkr = {
 		.enable_reg = 0x75034,
 		.enable_mask = BIT(0),
@@ -1957,7 +1957,7 @@ static struct clk_branch gcc_sdcc2_apps_clk = {
 
 static struct clk_branch gcc_ufs_ahb_clk = {
 	.halt_reg = 0x7500c,
-	.halt_check = BRANCH_HALT,
+	.halt_check = BRANCH_HALT_SKIP,
 	.clkr = {
 		.enable_reg = 0x7500c,
 		.enable_mask = BIT(0),
@@ -1970,7 +1970,7 @@ static struct clk_branch gcc_ufs_ahb_clk = {
 
 static struct clk_branch gcc_ufs_axi_clk = {
 	.halt_reg = 0x75008,
-	.halt_check = BRANCH_HALT,
+	.halt_check = BRANCH_HALT_SKIP,
 	.clkr = {
 		.enable_reg = 0x75008,
 		.enable_mask = BIT(0),
@@ -1988,7 +1988,7 @@ static struct clk_branch gcc_ufs_axi_clk = {
 
 static struct clk_branch gcc_ufs_clkref_clk = {
 	.halt_reg = 0x88008,
-	.halt_check = BRANCH_HALT,
+	.halt_check = BRANCH_HALT_SKIP,
 	.clkr = {
 		.enable_reg = 0x88008,
 		.enable_mask = BIT(0),
@@ -2001,7 +2001,7 @@ static struct clk_branch gcc_ufs_clkref_clk = {
 
 static struct clk_branch gcc_ufs_ice_core_clk = {
 	.halt_reg = 0x7600c,
-	.halt_check = BRANCH_HALT,
+	.halt_check = BRANCH_HALT_SKIP,
 	.clkr = {
 		.enable_reg = 0x7600c,
 		.enable_mask = BIT(0),
@@ -2019,7 +2019,7 @@ static struct clk_branch gcc_ufs_ice_core_clk = {
 
 static struct clk_branch gcc_ufs_phy_aux_clk = {
 	.halt_reg = 0x76040,
-	.halt_check = BRANCH_HALT,
+	.halt_check = BRANCH_HALT_SKIP,
 	.clkr = {
 		.enable_reg = 0x76040,
 		.enable_mask = BIT(0),
@@ -2076,7 +2076,7 @@ static struct clk_branch gcc_ufs_tx_symbol_0_clk = {
 
 static struct clk_branch gcc_ufs_unipro_core_clk = {
 	.halt_reg = 0x76008,
-	.halt_check = BRANCH_HALT,
+	.halt_check = BRANCH_HALT_SKIP,
 	.clkr = {
 		.enable_reg = 0x76008,
 		.enable_mask = BIT(0),
@@ -2254,7 +2254,7 @@ static struct gdsc ufs_gdsc = {
 		.name = "ufs_gdsc",
 	},
 	.pwrsts = PWRSTS_OFF_ON,
-	.flags = VOTABLE,
+	.flags = VOTABLE | ALWAYS_ON,
 };
 
 static struct gdsc usb_30_gdsc = {

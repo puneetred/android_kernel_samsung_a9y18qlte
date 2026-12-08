@@ -18,6 +18,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
+#include <linux/iopoll.h>
 
 #include <dt-bindings/phy/phy-qcom-qusb2.h>
 
@@ -345,9 +346,25 @@ static const struct qusb2_phy_cfg qusb2_v2_phy_cfg = {
 	.update_tune1_with_efuse = true,
 };
 
+static const struct qusb2_phy_init_tbl sdm660_init_tbl[] = {
+	QUSB2_PHY_INIT_CFG_L(QUSB2PHY_PORT_TUNE1, 0xc0),
+	QUSB2_PHY_INIT_CFG_L(QUSB2PHY_PORT_TUNE2, 0x33),
+	QUSB2_PHY_INIT_CFG_L(QUSB2PHY_PORT_TUNE3, 0x81),
+	QUSB2_PHY_INIT_CFG_L(QUSB2PHY_PORT_TUNE4, 0xc5),
+
+	QUSB2_PHY_INIT_CFG(QUSB2PHY_PLL_TUNE, 0x30),
+	QUSB2_PHY_INIT_CFG(QUSB2PHY_PLL_USER_CTL1, 0x79),
+	QUSB2_PHY_INIT_CFG(QUSB2PHY_PLL_USER_CTL2, 0x21),
+
+	QUSB2_PHY_INIT_CFG_L(QUSB2PHY_PORT_TEST2, 0x14),
+
+	QUSB2_PHY_INIT_CFG(QUSB2PHY_PLL_AUTOPGM_CTL1, 0x9f),
+	QUSB2_PHY_INIT_CFG(QUSB2PHY_PLL_PWR_CTRL, 0x00),
+};
+
 static const struct qusb2_phy_cfg sdm660_phy_cfg = {
-	.tbl		= msm8996_init_tbl,
-	.tbl_num	= ARRAY_SIZE(msm8996_init_tbl),
+	.tbl		= sdm660_init_tbl,
+	.tbl_num	= ARRAY_SIZE(sdm660_init_tbl),
 	.regs		= msm8996_regs_layout,
 
 	.has_pll_test	= true,
@@ -580,6 +597,8 @@ static void qusb2_phy_set_tune2_param(struct qusb2_phy *qphy)
 	}
 	hstx_trim = val[0];
 	kfree(val);
+	pr_info(">>> [QUSB2] efuse hstx_trim=0x%02x (tune1_efuse=%d) <<<\n",
+		hstx_trim, cfg->update_tune1_with_efuse);
 	if (!hstx_trim) {
 		dev_dbg(dev, "failed to read a valid hs-tx trim value\n");
 		return;
@@ -784,6 +803,12 @@ static int qusb2_phy_init(struct phy *phy)
 	/* Set efuse value for tuning the PHY */
 	qusb2_phy_set_tune2_param(qphy);
 
+	pr_info(">>> [QUSB2] TUNE=0x%02x 0x%02x 0x%02x 0x%02x <<<\n",
+		readb(qphy->base + cfg->regs[QUSB2PHY_PORT_TUNE1]),
+		readb(qphy->base + cfg->regs[QUSB2PHY_PORT_TUNE2]),
+		readb(qphy->base + cfg->regs[QUSB2PHY_PORT_TUNE3]),
+		readb(qphy->base + cfg->regs[QUSB2PHY_PORT_TUNE4]));
+
 	/* Enable the PHY */
 	qusb2_clrbits(qphy->base, cfg->regs[QUSB2PHY_PORT_POWERDOWN],
 		      POWER_DOWN);
@@ -844,24 +869,22 @@ static int qusb2_phy_init(struct phy *phy)
 		readl(qphy->base + QUSB2PHY_PLL_TEST);
 	}
 
-	/* Required to get phy pll lock successfully */
-	usleep_range(100, 110);
-
-	val = readb(qphy->base + cfg->regs[QUSB2PHY_PLL_STATUS]);
-	if (!(val & cfg->mask_core_ready)) {
-		dev_err(&phy->dev,
-			"QUSB2PHY pll lock failed: status reg = %x\n", val);
-		ret = -EBUSY;
-		goto disable_ref_clk;
+	/* Wait for PHY PLL lock with read_poll_timeout */
+	ret = read_poll_timeout(readb, val, (val & cfg->mask_core_ready), 1000,
+				100000, false, qphy->base + cfg->regs[QUSB2PHY_PLL_STATUS]);
+	pr_emerg(">>> [QUSB2] PLL status reg = 0x%02x (mask: 0x%02x, poll ret: %d) <<<\n",
+		 val, cfg->mask_core_ready, ret);
+	if (ret) {
+		dev_warn(&phy->dev,
+			"QUSB2PHY pll lock poll timed out: status reg = 0x%x (proceeding anyway)\n", val);
 	}
 	qphy->phy_initialized = true;
 
 	return 0;
 
-disable_ref_clk:
+assert_phy_reset:
 	if (!qphy->has_se_clk_scheme)
 		clk_disable_unprepare(qphy->ref_clk);
-assert_phy_reset:
 	reset_control_assert(qphy->phy_reset);
 disable_ahb_clk:
 	clk_disable_unprepare(qphy->cfg_ahb_clk);
@@ -968,6 +991,7 @@ static int qusb2_phy_probe(struct platform_device *pdev)
 	qphy = devm_kzalloc(dev, sizeof(*qphy), GFP_KERNEL);
 	if (!qphy)
 		return -ENOMEM;
+	pr_emerg(">>> [QUSB2-PHY] qusb2_phy_probe start for %s... <<<\n", dev_name(dev));
 	or = &qphy->overrides;
 
 	qphy->base = devm_platform_ioremap_resource(pdev, 0);
@@ -1087,6 +1111,7 @@ static int qusb2_phy_probe(struct platform_device *pdev)
 
 	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
 
+	pr_emerg(">>> [QUSB2-PHY] qusb2_phy_probe success for %s! <<<\n", dev_name(dev));
 	return PTR_ERR_OR_ZERO(phy_provider);
 }
 

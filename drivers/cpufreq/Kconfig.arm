@@ -263,6 +263,15 @@ config ARM_TI_CPUFREQ
 	  data provided. Required for cpufreq support on AM335x, AM437x,
 	  DRA7x, and AM57x platforms.
 
+config ARM_QCOM_CPUFREQ_OSM_SDM660
+	bool "Qualcomm SDM660 OSM CPUFreq and CPRh open-loop driver"
+	depends on ARCH_QCOM || COMPILE_TEST
+	select PM_OPP
+	help
+	  This adds CPUFreq frequency scaling support for Qualcomm SDM660
+	  Operating State Manager (OSM) with CPRh open-loop voltage table
+	  initialization.
+
 config ARM_PXA2xx_CPUFREQ
 	tristate "Intel PXA2xx CPUfreq driver"
 	depends on PXA27x || PXA25x || COMPILE_TEST

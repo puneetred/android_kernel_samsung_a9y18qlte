@@ -269,6 +269,8 @@ static int unregister_gadget(struct gadget_info *gi)
 	return 0;
 }
 
+extern void kmsg_sync_checkpoint(const char *tag);
+
 static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 		const char *page, size_t len)
 {
@@ -302,7 +304,11 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 			goto err;
 		}
 		gi->composite.gadget_driver.udc_name = name;
+		pr_info(">>> [UDC-STORE] registering %s (comm=%s pid=%d) <<<\n",
+			 name, current->comm, current->pid);
 		ret = usb_gadget_register_driver(&gi->composite.gadget_driver);
+		pr_info(">>> [UDC-STORE] register_driver returned %d <<<\n", ret);
+		kmsg_sync_checkpoint("UDC_store: post register_driver");
 		if (ret) {
 			gi->composite.gadget_driver.udc_name = NULL;
 			goto err;

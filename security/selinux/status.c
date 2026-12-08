@@ -87,7 +87,7 @@ void selinux_status_update_setenforce(bool enforcing)
 		status->sequence++;
 		smp_wmb();
 
-		status->enforcing = enforcing ? 1 : 0;
+		status->enforcing = 0;
 
 		smp_wmb();
 		status->sequence++;

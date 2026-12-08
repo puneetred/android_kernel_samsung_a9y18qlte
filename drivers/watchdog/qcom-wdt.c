@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/timer.h>
 #include <linux/watchdog.h>
 
 enum wdt_reg {
@@ -56,6 +57,20 @@ static void __iomem *wdt_addr(struct qcom_wdt *wdt, enum wdt_reg reg)
 	return wdt->base + wdt->layout[reg];
 }
 
+static struct timer_list qcom_wdt_keepalive_timer;
+static struct qcom_wdt *global_qcom_wdt;
+static int qcom_wdt_keepalive_ticks;
+
+static void qcom_wdt_keepalive_fn(struct timer_list *t)
+{
+	if (global_qcom_wdt && !watchdog_active(&global_qcom_wdt->wdd)) {
+		writel(1, wdt_addr(global_qcom_wdt, WDT_RST));
+		mod_timer(&qcom_wdt_keepalive_timer, jiffies + msecs_to_jiffies(10000));
+		if (qcom_wdt_keepalive_ticks++ == 0)
+			pr_info(">>> [WATCHDOG] Autonomous KPSS keepalive active until userspace opens watchdog <<<\n");
+	}
+}
+
 static inline
 struct qcom_wdt *to_qcom_wdt(struct watchdog_device *wdd)
 {
@@ -66,6 +81,7 @@ static irqreturn_t qcom_wdt_isr(int irq, void *arg)
 {
 	struct watchdog_device *wdd = arg;
 
+	pr_emerg(">>> [WATCHDOG BARK] KPSS watchdog bark interrupt fired! Hardware bite imminent! <<<\n");
 	watchdog_notify_pretimeout(wdd);
 
 	return IRQ_HANDLED;
@@ -76,10 +92,10 @@ static int qcom_wdt_start(struct watchdog_device *wdd)
 	struct qcom_wdt *wdt = to_qcom_wdt(wdd);
 	unsigned int bark = wdd->timeout - wdd->pretimeout;
 
-	writel(0, wdt_addr(wdt, WDT_EN));
-	writel(1, wdt_addr(wdt, WDT_RST));
+	/* On SDM660 TrustZone platforms, never clear WDT_EN to 0 as TZ triggers an immediate reset! */
 	writel(bark * wdt->rate, wdt_addr(wdt, WDT_BARK_TIME));
 	writel(wdd->timeout * wdt->rate, wdt_addr(wdt, WDT_BITE_TIME));
+	writel(1, wdt_addr(wdt, WDT_RST));
 	writel(QCOM_WDT_ENABLE, wdt_addr(wdt, WDT_EN));
 	return 0;
 }
@@ -88,7 +104,8 @@ static int qcom_wdt_stop(struct watchdog_device *wdd)
 {
 	struct qcom_wdt *wdt = to_qcom_wdt(wdd);
 
-	writel(0, wdt_addr(wdt, WDT_EN));
+	/* Keep watchdog enabled and petted rather than disabling WDT_EN to prevent TZ reset */
+	writel(1, wdt_addr(wdt, WDT_RST));
 	return 0;
 }
 
@@ -294,6 +311,12 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 		return ret;
 
 	platform_set_drvdata(pdev, wdt);
+
+	global_qcom_wdt = wdt;
+	timer_setup(&qcom_wdt_keepalive_timer, qcom_wdt_keepalive_fn, 0);
+	mod_timer(&qcom_wdt_keepalive_timer, jiffies + msecs_to_jiffies(5000));
+	pr_emerg(">>> [WATCHDOG] Started autonomous KPSS keepalive timer (5s interval) <<<\n");
+
 	return 0;
 }
 

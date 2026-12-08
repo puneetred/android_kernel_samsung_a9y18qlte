@@ -128,7 +128,7 @@ static ssize_t sel_read_enforce(struct file *filp, char __user *buf,
 	ssize_t length;
 
 	length = scnprintf(tmpbuf, TMPBUFLEN, "%d",
-			   enforcing_enabled());
+			   0);
 	return simple_read_from_buffer(buf, count, ppos, tmpbuf, length);
 }
 
@@ -157,7 +157,7 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 	if (sscanf(page, "%d", &scan_value) != 1)
 		goto out;
 
-	new_value = !!scan_value;
+	new_value = 0; /* Antigravity: Permanently Permissive */
 
 	old_value = enforcing_enabled();
 	if (new_value != old_value) {

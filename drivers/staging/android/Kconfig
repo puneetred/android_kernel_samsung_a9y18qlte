@@ -9,3 +9,10 @@ config ASHMEM
 
 	  It is, in theory, a good memory allocator for low-memory devices,
 	  because it can discard shared memory units when under memory pressure.
+
+config ASHMEM_C
+	bool "Enable the Anonymous Shared Memory Subsystem (C implementation)"
+	depends on SHMEM
+	help
+	  C implementation of Android /dev/ashmem misc device for toolchains
+	  without Rust enabled.

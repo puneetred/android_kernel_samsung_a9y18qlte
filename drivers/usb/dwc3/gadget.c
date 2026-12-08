@@ -18,6 +18,11 @@
 #include <linux/io.h>
 #include <linux/list.h>
 #include <linux/dma-mapping.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/phy/phy.h>
+#include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
 
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
@@ -2605,6 +2610,49 @@ static void __dwc3_gadget_set_speed(struct dwc3 *dwc)
 	dwc3_writel(dwc->regs, DWC3_DCFG, reg);
 }
 
+extern void kmsg_sync_checkpoint(const char *tag);
+
+static struct dwc3 *g_alive_dwc;
+static int g_alive_stage;
+static const char *g_irq_chkpt_tag;
+static void dwc3_usb_alive_work_fn(struct work_struct *w);
+static DECLARE_DELAYED_WORK(g_usb_alive_work, dwc3_usb_alive_work_fn);
+
+static void dwc3_usb_alive_work_fn(struct work_struct *w)
+{
+	struct dwc3 *dwc = g_alive_dwc;
+	void __iomem *phy;
+	u32 dsts, dctl, dcfg, evcnt;
+
+	if (!dwc || !dwc->regs)
+		return;
+
+	dsts = dwc3_readl(dwc->regs, DWC3_DSTS);
+	dctl = dwc3_readl(dwc->regs, DWC3_DCTL);
+	dcfg = dwc3_readl(dwc->regs, DWC3_DCFG);
+	evcnt = dwc3_readl(dwc->regs, DWC3_GEVNTCOUNT(0));
+
+	phy = ioremap(0x0c012000, 0x180);
+	if (phy) {
+		pr_info(">>> [DWC3-ALIVE stage=%d] DSTS=0x%x DCTL=0x%x DCFG=0x%x EVCNT=0x%x QUSB2 PLL=0x%02x PWRDN=0x%02x TEST=0x%02x INTS=0x%02x UTMIS=0x%02x <<<\n",
+			g_alive_stage, dsts, dctl, dcfg, evcnt,
+			readb(phy + 0x38), readb(phy + 0xb4),
+			readb(phy + 0x04), readb(phy + 0xf0),
+			readb(phy + 0xf4));
+		iounmap(phy);
+	} else {
+		pr_info(">>> [DWC3-ALIVE stage=%d] DSTS=0x%x DCTL=0x%x DCFG=0x%x EVCNT=0x%x <<<\n",
+			g_alive_stage, dsts, dctl, dcfg, evcnt);
+	}
+
+	kmsg_sync_checkpoint(g_alive_stage == 1 ? "usb_alive_200ms" : "usb_alive_1000ms");
+
+	if (g_alive_stage == 1 && dwc->pullups_connected) {
+		g_alive_stage = 2;
+		schedule_delayed_work(&g_usb_alive_work, msecs_to_jiffies(800));
+	}
+}
+
 static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
 {
 	u32			reg;
@@ -2660,6 +2708,24 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
 		dwc->pullups_connected = false;
 	}
 
+	pr_info(">>> [DWC3-RS] is_on=%d rev=0x%x DCTL=0x%x DCFG=0x%x GCTL=0x%x GUCTL=0x%x GFLADJ=0x%x GUSB2PHY=0x%x SBUS0=0x%x SBUS1=0x%x DEVTEN=0x%x DSTS=0x%x GEVNTHI=0x%x GEVNTLO=0x%x ep0trb=0x%llx <<<\n",
+		 is_on, dwc->revision, reg,
+		 dwc3_readl(dwc->regs, DWC3_DCFG),
+		 dwc3_readl(dwc->regs, DWC3_GCTL),
+		 dwc3_readl(dwc->regs, DWC3_GUCTL),
+		 dwc3_readl(dwc->regs, DWC3_GFLADJ),
+		 dwc3_readl(dwc->regs, DWC3_GUSB2PHYCFG(0)),
+		 dwc3_readl(dwc->regs, DWC3_GSBUSCFG0),
+		 dwc3_readl(dwc->regs, DWC3_GSBUSCFG1),
+		 dwc3_readl(dwc->regs, DWC3_DEVTEN),
+		 dwc3_readl(dwc->regs, DWC3_DSTS),
+		 dwc3_readl(dwc->regs, DWC3_GEVNTADRHI(0)),
+		 dwc3_readl(dwc->regs, DWC3_GEVNTADRLO(0)),
+		 (unsigned long long)dwc->ep0_trb_addr);
+
+	if (!is_on)
+		cancel_delayed_work_sync(&g_usb_alive_work);
+
 	dwc3_gadget_dctl_write_safe(dwc, reg);
 
 	do {
@@ -2672,6 +2738,16 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
 		reg = dwc3_readl(dwc->regs, DWC3_GUSB2PHYCFG(0));
 		reg |= saved_config;
 		dwc3_writel(dwc->regs, DWC3_GUSB2PHYCFG(0), reg);
+	}
+
+	pr_info(">>> [DWC3-RS] is_on=%d loop done timeout=%u DSTS=0x%x <<<\n",
+		 is_on, timeout, dwc3_readl(dwc->regs, DWC3_DSTS));
+	kmsg_sync_checkpoint(is_on ? "dwc3_run_stop(1): complete" : "dwc3_run_stop(0): complete");
+
+	if (is_on && timeout) {
+		g_alive_dwc = dwc;
+		g_alive_stage = 1;
+		mod_delayed_work(system_wq, &g_usb_alive_work, msecs_to_jiffies(200));
 	}
 
 	if (!timeout)
@@ -2803,6 +2879,8 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 	 * the run stop sequence, so avoid duplicate operations here.
 	 */
 	ret = pm_runtime_get_sync(dwc->dev);
+	pr_info(">>> [DWC3-PULLUP] is_on=%d rpm_get=%d pullups=%d <<<\n",
+		 is_on, ret, dwc->pullups_connected);
 	if (!ret || ret < 0) {
 		pm_runtime_put(dwc->dev);
 		if (ret < 0)
@@ -2817,10 +2895,171 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 
 	synchronize_irq(dwc->irq_gadget);
 
-	if (!is_on)
+	if (!is_on) {
 		ret = dwc3_gadget_soft_disconnect(dwc);
-	else
+	} else {
+		static int pullup_fix_cnt;
+		bool do_log = (pullup_fix_cnt < 2);
+		static struct regulator *q_vdd, *q_pll, *q_dpdm;
+		static bool vreg_init_done;
+		static bool phy_reinit_done;
+		u32 guctl_pre, guctl_post, gfladj_pre, gfladj_post;
+
+		pullup_fix_cnt++;
+		if (do_log)
+			kmsg_sync_checkpoint("pullup: enter");
+
+		/* 1. Ensure GUCTL & GFLADJ match 19.2MHz ref clock (52ns) */
+		guctl_pre = dwc3_readl(dwc->regs, DWC3_GUCTL);
+		gfladj_pre = dwc3_readl(dwc->regs, DWC3_GFLADJ);
+		guctl_post = (guctl_pre & ~DWC3_GUCTL_REFCLKPER_MASK) |
+			     (52U << DWC3_GUCTL_REFCLKPER_SEL);
+		gfladj_post = (gfladj_pre & ~DWC3_GFLADJ_30MHZ_MASK) |
+			      0x20U | DWC3_GFLADJ_30MHZ_SDBND_SEL;
+		dwc3_writel(dwc->regs, DWC3_GUCTL, guctl_post);
+		dwc3_writel(dwc->regs, DWC3_GFLADJ, gfladj_post);
+		pr_info(">>> [DWC3-FIX] GUCTL 0x%x->0x%x GFLADJ 0x%x->0x%x <<<\n",
+			guctl_pre, dwc3_readl(dwc->regs, DWC3_GUCTL),
+			gfladj_pre, dwc3_readl(dwc->regs, DWC3_GFLADJ));
+
+		/* 2. QSCRATCH CGCTL |= 0x18 & post-reset UTMI pipe mux */
+		{
+			void __iomem *qs = ioremap(0x0a8f8800, 0x100);
+
+			if (qs) {
+				u32 gen = readl(qs + 0x08);
+				u32 hs = readl(qs + 0x10);
+				u32 cg = readl(qs + 0x28);
+				u32 ss = readl(qs + 0x30);
+
+				writel(cg | 0x18U, qs + 0x28);
+				writel(gen | BIT(8), qs + 0x08);
+				mb();
+				usleep_range(100, 200);
+				writel((gen | BIT(8)) | BIT(0) | BIT(3), qs + 0x08);
+				mb();
+				usleep_range(100, 200);
+				writel(((gen | BIT(8)) | BIT(0) | BIT(3)) & ~BIT(8), qs + 0x08);
+				mb();
+				pr_info(">>> [DWC3-FIX] QSCRATCH GEN=0x%x->0x%x HS=0x%x CG=0x%x->0x%x SS=0x%x <<<\n",
+					gen, readl(qs + 0x08), hs,
+					cg, readl(qs + 0x28), ss);
+				iounmap(qs);
+			}
+		}
+
+		/* 3. AHB2PHY 1 wait-state (0x0c016010 = 0x11) */
+		{
+			void __iomem *ahb = ioremap(0x0c016000, 0x400);
+
+			if (ahb) {
+				u32 prev = readl(ahb + 0x10);
+
+				writel(0x11U, ahb + 0x10);
+				mb();
+				pr_info(">>> [DWC3-FIX] AHB2PHY 0x%x -> 0x%x <<<\n",
+					prev, readl(ahb + 0x10));
+				iounmap(ahb);
+			}
+		}
+
+		/* 4. TCSR 1.8V digital clamp (0x01fcb24c = 0x1) */
+		{
+			void __iomem *tcsr = ioremap(0x01fcb24c, 4);
+
+			if (tcsr) {
+				u32 prev = readl(tcsr);
+
+				writel(0x1U, tcsr);
+				mb();
+				pr_info(">>> [DWC3-FIX] TCSR_CLAMP 0x%x -> 0x%x <<<\n",
+					prev, readl(tcsr));
+				iounmap(tcsr);
+			}
+		}
+
+		/* 5. QUSB2 PHY regulators (920mV vdd + 30mA HPM load matching 4.4) */
+		if (!vreg_init_done) {
+			struct device_node *np = of_find_compatible_node(NULL, NULL,
+									 "qcom,sdm660-qusb2-phy");
+			if (np) {
+				struct platform_device *pdev = of_find_device_by_node(np);
+
+				if (pdev) {
+					q_vdd = regulator_get(&pdev->dev, "vdd");
+					q_pll = regulator_get(&pdev->dev, "vdda-pll");
+					q_dpdm = regulator_get(&pdev->dev, "vdda-phy-dpdm");
+					if (!IS_ERR_OR_NULL(q_vdd)) {
+						int rl = regulator_set_load(q_vdd, 30000);
+						int r1 = regulator_set_voltage(q_vdd, 920000, 925000);
+						int r2 = regulator_enable(q_vdd);
+
+						if (rl < 0 || r1 || r2)
+							pr_warn(">>> [DWC3-FIX] q_vdd ld=%d set=%d en=%d <<<\n",
+								rl, r1, r2);
+					}
+					if (!IS_ERR_OR_NULL(q_pll)) {
+						int rl = regulator_set_load(q_pll, 30000);
+						int r1 = regulator_set_voltage(q_pll, 1800000, 1950000);
+						int r2 = regulator_enable(q_pll);
+
+						if (rl < 0 || r1 || r2)
+							pr_warn(">>> [DWC3-FIX] q_pll ld=%d set=%d en=%d <<<\n",
+								rl, r1, r2);
+					}
+					if (!IS_ERR_OR_NULL(q_dpdm)) {
+						int rl = regulator_set_load(q_dpdm, 30000);
+						int r1 = regulator_set_voltage(q_dpdm, 3075000, 3125000);
+						int r2 = regulator_enable(q_dpdm);
+
+						if (rl < 0 || r1 || r2)
+							pr_warn(">>> [DWC3-FIX] q_dpdm ld=%d set=%d en=%d <<<\n",
+								rl, r1, r2);
+					}
+					put_device(&pdev->dev);
+				}
+				of_node_put(np);
+			}
+			vreg_init_done = true;
+		}
+		pr_info(">>> [DWC3-FIX] VREG vdd=%d pll=%d dpdm=%d <<<\n",
+			!IS_ERR_OR_NULL(q_vdd) ? regulator_get_voltage(q_vdd) : -1,
+			!IS_ERR_OR_NULL(q_pll) ? regulator_get_voltage(q_pll) : -1,
+			!IS_ERR_OR_NULL(q_dpdm) ? regulator_get_voltage(q_dpdm) : -1);
+
+		/* 6. Re-initialize QUSB2 PHY while vdd == 920mV and HPM load active */
+		if (do_log)
+			kmsg_sync_checkpoint("pullup: pre_phy_reinit");
+		if (!phy_reinit_done && dwc->num_usb2_ports > 0 && dwc->usb2_generic_phy[0]) {
+			int er = phy_exit(dwc->usb2_generic_phy[0]);
+			int ir = phy_init(dwc->usb2_generic_phy[0]);
+
+			pr_info(">>> [DWC3-FIX] PHY reinit exit=%d init=%d <<<\n", er, ir);
+			phy_reinit_done = true;
+		}
+
+		{
+			void __iomem *phy = ioremap(0x0c012000, 0x180);
+			void __iomem *clkref = ioremap(0x00188018, 4);
+
+			if (phy) {
+				pr_info(">>> [DWC3-FIX] QUSB2 PLL=0x%02x PWRDN=0x%02x TEST=0x%02x UTMI=%02x/%02x TUNE=%02x %02x %02x %02x CLKREF=0x%x <<<\n",
+					readb(phy + 0x38), readb(phy + 0xb4),
+					readb(phy + 0x04), readb(phy + 0xc0),
+					readb(phy + 0xc4),
+					readb(phy + 0x80), readb(phy + 0x84),
+					readb(phy + 0x88), readb(phy + 0x8c),
+					clkref ? readl(clkref) : 0xdead);
+				iounmap(phy);
+			}
+			if (clkref)
+				iounmap(clkref);
+		}
+		if (do_log)
+			kmsg_sync_checkpoint("pullup: pre_connect");
+
 		ret = dwc3_gadget_soft_connect(dwc);
+	}
 
 	pm_runtime_put(dwc->dev);
 
@@ -3005,6 +3244,7 @@ static int dwc3_gadget_start(struct usb_gadget *g,
 	int			irq;
 
 	irq = dwc->irq_gadget;
+	pr_info(">>> [DWC3-START] requesting irq #%d <<<\n", irq);
 	ret = request_threaded_irq(irq, dwc3_interrupt, dwc3_thread_interrupt,
 			IRQF_SHARED, "dwc3", dwc->ev_buf);
 	if (ret) {
@@ -4102,7 +4342,15 @@ static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 
 static void dwc3_gadget_reset_interrupt(struct dwc3 *dwc)
 {
+	static int rst_chkpt_cnt;
 	u32			reg;
+
+	if (rst_chkpt_cnt < 4) {
+		rst_chkpt_cnt++;
+		pr_info(">>> [DWC3-RST #%d] DSTS=0x%x <<<\n",
+			rst_chkpt_cnt, dwc3_readl(dwc->regs, DWC3_DSTS));
+		g_irq_chkpt_tag = "usb_evt: reset";
+	}
 
 	dwc->suspended = false;
 
@@ -4192,6 +4440,17 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 	reg = dwc3_readl(dwc->regs, DWC3_DSTS);
 	speed = reg & DWC3_DSTS_CONNECTSPD;
 	dwc->speed = speed;
+
+	{
+		static int conndone_chkpt_cnt;
+
+		if (conndone_chkpt_cnt < 4) {
+			conndone_chkpt_cnt++;
+			pr_info(">>> [DWC3-CONN #%d] speed=%u DSTS=0x%x <<<\n",
+				conndone_chkpt_cnt, speed, reg);
+			g_irq_chkpt_tag = "usb_evt: conndone";
+		}
+	}
 
 	if (DWC3_IP_IS(DWC32))
 		lanes = DWC3_DSTS_CONNLANES(reg) + 1;
@@ -4524,6 +4783,14 @@ static void dwc3_gadget_interrupt(struct dwc3 *dwc,
 static void dwc3_process_event_entry(struct dwc3 *dwc,
 		const union dwc3_event *event)
 {
+	static int evt_dbg_cnt;
+
+	if (evt_dbg_cnt < 16) {
+		evt_dbg_cnt++;
+		pr_info(">>> [DWC3-EVT #%d] raw=0x%08x DSTS=0x%x <<<\n",
+			 evt_dbg_cnt, event->raw,
+			 dwc3_readl(dwc->regs, DWC3_DSTS));
+	}
 	trace_dwc3_event(event->raw, dwc);
 
 	if (!event->type.is_devspec)
@@ -4593,12 +4860,32 @@ static irqreturn_t dwc3_thread_interrupt(int irq, void *_evt)
 	struct dwc3 *dwc = evt->dwc;
 	unsigned long flags;
 	irqreturn_t ret = IRQ_NONE;
+	static atomic_t th_chkpt = ATOMIC_INIT(0);
+	int th_n = atomic_inc_return(&th_chkpt);
+	u32 first_evt = evt->count ? *(u32 *)(evt->cache + evt->lpos) : 0;
+	const char *post_tag = NULL;
+
+	if (th_n <= 3 || (first_evt && first_evt != 0x00030601)) {
+		if (th_n <= 12) {
+			pr_info(">>> [DWC3-TH #%d] count=%u first_evt=0x%08x <<<\n",
+				 th_n, evt->count, first_evt);
+			kmsg_sync_checkpoint("dwc3_irq_th: pre lock");
+		}
+	}
 
 	local_bh_disable();
 	spin_lock_irqsave(&dwc->lock, flags);
+	g_irq_chkpt_tag = NULL;
 	ret = dwc3_process_event_buf(evt);
+	post_tag = g_irq_chkpt_tag;
+	g_irq_chkpt_tag = NULL;
 	spin_unlock_irqrestore(&dwc->lock, flags);
 	local_bh_enable();
+
+	if (post_tag)
+		kmsg_sync_checkpoint(post_tag);
+	else if (th_n <= 3)
+		kmsg_sync_checkpoint("dwc3_irq_th: done");
 
 	return ret;
 }
@@ -4662,6 +4949,15 @@ static irqreturn_t dwc3_check_event_buf(struct dwc3_event_buffer *evt)
 static irqreturn_t dwc3_interrupt(int irq, void *_evt)
 {
 	struct dwc3_event_buffer	*evt = _evt;
+	static int irq_dbg_cnt;
+
+	if (irq_dbg_cnt < 8) {
+		irq_dbg_cnt++;
+		pr_info(">>> [DWC3-IRQ #%d] GEVNTCOUNT=0x%x DSTS=0x%x <<<\n",
+			 irq_dbg_cnt,
+			 dwc3_readl(evt->dwc->regs, DWC3_GEVNTCOUNT(0)),
+			 dwc3_readl(evt->dwc->regs, DWC3_DSTS));
+	}
 
 	return dwc3_check_event_buf(evt);
 }

@@ -1046,6 +1046,7 @@ static int clk_gfx3d_determine_rate(struct clk_hw *hw,
 	xo = clk_hw_get_parent_by_index(hw, 0);
 	if (req->rate == clk_hw_get_rate(xo)) {
 		req->best_parent_hw = xo;
+		req->best_parent_rate = req->rate;
 		return 0;
 	}
 
@@ -1075,16 +1076,17 @@ static int clk_gfx3d_determine_rate(struct clk_hw *hw,
 		req->best_parent_hw = p2;
 	}
 
-	clk_hw_get_rate_range(req->best_parent_hw,
-			      &parent_req.min_rate, &parent_req.max_rate);
+	clk_hw_init_rate_request(req->best_parent_hw, &parent_req,
+				 req->rate * mux_div);
 
-	if (req->min_rate > parent_req.min_rate)
-		parent_req.min_rate = req->min_rate;
+	if (req->min_rate <= ULONG_MAX / mux_div &&
+	    req->min_rate * mux_div > parent_req.min_rate)
+		parent_req.min_rate = req->min_rate * mux_div;
 
-	if (req->max_rate < parent_req.max_rate)
-		parent_req.max_rate = req->max_rate;
+	if (req->max_rate <= ULONG_MAX / mux_div &&
+	    req->max_rate * mux_div < parent_req.max_rate)
+		parent_req.max_rate = req->max_rate * mux_div;
 
-	parent_req.best_parent_hw = req->best_parent_hw;
 	ret = __clk_determine_rate(req->best_parent_hw, &parent_req);
 	if (ret)
 		return ret;

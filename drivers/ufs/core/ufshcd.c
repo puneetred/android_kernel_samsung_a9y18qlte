@@ -33,6 +33,8 @@
 #include <ufs/unipro.h>
 #include "ufs-sysfs.h"
 #include "ufs-debugfs.h"
+
+extern void qcom_sdm660_pet_watchdog(void);
 #include "ufs-fault-injection.h"
 #include "ufs_bsg.h"
 #include "ufshcd-crypto.h"
@@ -5064,6 +5066,8 @@ int ufshcd_hba_enable(struct ufs_hba *hba)
 {
 	int ret;
 
+	qcom_sdm660_pet_watchdog();
+
 	if (hba->quirks & UFSHCI_QUIRK_BROKEN_HCE) {
 		ufshcd_set_link_off(hba);
 		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
@@ -5087,6 +5091,7 @@ int ufshcd_hba_enable(struct ufs_hba *hba)
 		ret = ufshcd_hba_execute_hce(hba);
 	}
 
+	qcom_sdm660_pet_watchdog();
 	return ret;
 }
 EXPORT_SYMBOL_GPL(ufshcd_hba_enable);
@@ -5166,16 +5171,17 @@ static int ufshcd_link_startup(struct ufs_hba *hba)
 
 link_startup:
 	do {
+		qcom_sdm660_pet_watchdog();
 		ufshcd_vops_link_startup_notify(hba, PRE_CHANGE);
 
 		ret = ufshcd_dme_link_startup(hba);
+		qcom_sdm660_pet_watchdog();
 
 		/* check if device is detected by inter-connect layer */
 		if (!ret && !ufshcd_is_device_present(hba)) {
 			ufshcd_update_evt_hist(hba,
 					       UFS_EVT_LINK_STARTUP_FAIL,
 					       0);
-			dev_err(hba->dev, "%s: Device not present\n", __func__);
 			ret = -ENXIO;
 			goto out;
 		}
@@ -5224,7 +5230,9 @@ link_startup:
 
 	/* Clear UECPA once due to LINERESET has happened during LINK_STARTUP */
 	ufshcd_readl(hba, REG_UIC_ERROR_CODE_PHY_ADAPTER_LAYER);
+	pr_emerg(">>> [UFS-LINK] calling ufshcd_make_hba_operational... <<<\n");
 	ret = ufshcd_make_hba_operational(hba);
+	pr_emerg(">>> [UFS-LINK] ufshcd_make_hba_operational ret=%d <<<\n", ret);
 out:
 	if (ret) {
 		dev_err(hba->dev, "link startup failed %d\n", ret);
@@ -9035,6 +9043,7 @@ static int ufshcd_add_lus(struct ufs_hba *hba)
 
 	ufs_bsg_probe(hba);
 	scsi_scan_host(hba->host);
+	qcom_sdm660_pet_watchdog();
 
 out:
 	return ret;
@@ -9123,7 +9132,10 @@ static int ufshcd_device_init(struct ufs_hba *hba, bool init_dev_params)
 
 	hba->ufshcd_state = UFSHCD_STATE_RESET;
 
+	qcom_sdm660_pet_watchdog();
+
 	ret = ufshcd_link_startup(hba);
+	qcom_sdm660_pet_watchdog();
 	if (ret)
 		return ret;
 
@@ -9143,11 +9155,13 @@ static int ufshcd_device_init(struct ufs_hba *hba, bool init_dev_params)
 	}
 
 	/* Verify device initialization by sending NOP OUT UPIU */
+	qcom_sdm660_pet_watchdog();
 	ret = ufshcd_verify_dev_init(hba);
 	if (ret)
 		return ret;
 
 	/* Initiate UFS initialization, and waiting until completion */
+	qcom_sdm660_pet_watchdog();
 	ret = ufshcd_complete_dev_init(hba);
 	if (ret)
 		return ret;
@@ -9293,10 +9307,14 @@ static void ufshcd_async_scan(void *data, async_cookie_t cookie)
 	struct ufs_hba *hba = (struct ufs_hba *)data;
 	int ret;
 
+	qcom_sdm660_pet_watchdog();
+
 	down(&hba->host_sem);
 	/* Initialize hba, detect and initialize UFS device */
 	ret = ufshcd_probe_hba(hba, true);
 	up(&hba->host_sem);
+
+	qcom_sdm660_pet_watchdog();
 
 	ufs_sysfs_add_nodes(hba->dev);
 	trace_android_vh_ufs_update_sysfs(hba);
@@ -10806,6 +10824,8 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	struct Scsi_Host *host = hba->host;
 	struct device *dev = hba->dev;
 
+	qcom_sdm660_pet_watchdog();
+
 	/*
 	 * dev_set_drvdata() must be called before any callbacks are registered
 	 * that use dev_get_drvdata() (frequency scaling, clock scaling, hwmon,
@@ -10853,6 +10873,8 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	err = ufshcd_hba_init(hba);
 	if (err)
 		goto out_error;
+
+	qcom_sdm660_pet_watchdog();
 
 	/* Read capabilities registers */
 	err = ufshcd_hba_capabilities(hba);
