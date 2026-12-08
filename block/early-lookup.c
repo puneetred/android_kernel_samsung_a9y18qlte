@@ -109,6 +109,56 @@ static int __init match_dev_by_label(struct device *dev, const void *data)
 	return 1;
 }
 
+static int match_dev_by_label_noinit(struct device *dev, const void *data)
+{
+	struct block_device *bdev = dev_to_bdev(dev);
+	const char *label = data;
+
+	if (!bdev->bd_meta_info || strcmp(label, bdev->bd_meta_info->volname))
+		return 0;
+	return 1;
+}
+
+dev_t kmsg_find_partlabel_devt(const char *label)
+{
+	struct device *dev = class_find_device(&block_class, NULL, label,
+					       &match_dev_by_label_noinit);
+	dev_t devt = 0;
+
+	if (dev) {
+		devt = dev->devt;
+		put_device(dev);
+	}
+	return devt;
+}
+EXPORT_SYMBOL_GPL(kmsg_find_partlabel_devt);
+
+dev_t kmsg_lookup_devt(const char *name, int partno)
+{
+	dev_t devt = 0;
+	struct class_dev_iter iter;
+	struct device *dev;
+
+	class_dev_iter_init(&iter, &block_class, NULL, &disk_type);
+	while ((dev = class_dev_iter_next(&iter))) {
+		struct gendisk *disk = dev_to_disk(dev);
+		struct block_device *part;
+
+		if (strcmp(dev_name(dev), name))
+			continue;
+
+		rcu_read_lock();
+		part = xa_load(&disk->part_tbl, partno);
+		if (part)
+			devt = part->bd_dev;
+		rcu_read_unlock();
+		break;
+	}
+	class_dev_iter_exit(&iter);
+	return devt;
+}
+EXPORT_SYMBOL_GPL(kmsg_lookup_devt);
+
 static int __init devt_from_partlabel(const char *label, dev_t *devt)
 {
 	struct device *dev;

@@ -9,15 +9,24 @@
 
 #include <linux/atomic.h>
 #include <linux/ctype.h>
+#include <linux/bio.h>
+#include <linux/blkdev.h>
+#include <linux/device.h>
 #include <linux/export.h>
+#include <linux/fs.h>
+#include <linux/gfp.h>
+#include <linux/init.h>
 #include <linux/kexec.h>
 #include <linux/kmod.h>
 #include <linux/kmsg_dump.h>
+#include <linux/mm.h>
 #include <linux/reboot.h>
 #include <linux/suspend.h>
 #include <linux/syscalls.h>
 #include <linux/syscore_ops.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 
 #include <trace/hooks/reboot.h>
 
@@ -716,6 +725,189 @@ DEFINE_MUTEX(system_transition_mutex);
  *
  * reboot doesn't sync: do that yourself before calling this.
  */
+extern dev_t kmsg_find_partlabel_devt(const char *label);
+extern dev_t kmsg_lookup_devt(const char *name, int partno);
+
+static DEFINE_MUTEX(kmsg_dump_bio_mutex);
+static atomic_t kmsg_chkpt_seq = ATOMIC_INIT(0);
+static int dump_kmsg_status = -EAGAIN;
+
+static inline bool kmsg_is_charger_boot(void)
+{
+	return saved_command_line &&
+	       strstr(saved_command_line, "androidboot.mode=charger");
+}
+
+static void kmsg_write_boot_region(u64 base_byte, const char *buf,
+				   size_t write_sz, bool verbose, int *out_err)
+{
+	dev_t devt;
+	struct file *f;
+	struct page *pg;
+	size_t off = 0;
+	int status = 0;
+
+	devt = kmsg_find_partlabel_devt("boot");
+	if (!devt)
+		devt = kmsg_lookup_devt("sda", 20);
+	if (!devt) {
+		if (verbose)
+			pr_emerg(">>> [REBOOT HOOK] boot blockdev not found (devt=0) <<<\n");
+		*out_err = -ENODEV;
+		return;
+	}
+
+	f = bdev_file_open_by_dev(devt, BLK_OPEN_WRITE, NULL, NULL);
+	if (IS_ERR(f))
+		f = bdev_file_open_by_dev(devt, BLK_OPEN_READ | BLK_OPEN_WRITE,
+					 NULL, NULL);
+	if (IS_ERR(f)) {
+		status = PTR_ERR(f);
+		if (verbose)
+			pr_emerg(">>> [REBOOT HOOK] bdev_file_open_by_dev(%u:%u) err=%d <<<\n",
+				 MAJOR(devt), MINOR(devt), status);
+		*out_err = status;
+		return;
+	}
+
+	pg = alloc_page(GFP_KERNEL);
+	if (!pg) {
+		bdev_fput(f);
+		*out_err = -ENOMEM;
+		return;
+	}
+
+	{
+		struct block_device *bdev = file_bdev(f);
+
+		for (off = 0; off < write_sz; off += PAGE_SIZE) {
+			struct bio *bio = bio_alloc(bdev, 1,
+				REQ_OP_WRITE | REQ_SYNC, GFP_KERNEL);
+			memcpy(page_address(pg), buf + off, PAGE_SIZE);
+			bio->bi_iter.bi_sector = (base_byte + off) >> 9;
+			if (!bio_add_page(bio, pg, PAGE_SIZE, 0)) {
+				bio_put(bio);
+				status = -EINVAL;
+				break;
+			}
+			status = submit_bio_wait(bio);
+			bio_put(bio);
+			if (status)
+				break;
+		}
+		if (!status)
+			blkdev_issue_flush(bdev);
+		sync_blockdev(bdev);
+	}
+
+	__free_page(pg);
+	bdev_fput(f);
+	if (verbose)
+		pr_emerg(">>> [REBOOT HOOK] bio wrote %zu/%zu @0x%llx to %u:%u status=%d <<<\n",
+			 off, write_sz, (unsigned long long)base_byte,
+			 MAJOR(devt), MINOR(devt), status);
+	*out_err = status;
+}
+
+static void dump_kmsg_work_fn(struct work_struct *work)
+{
+	const size_t buf_sz = 512 * 1024;
+	char *buf;
+	struct kmsg_dump_iter iter;
+	size_t hdr_len, pos_buf = 0, line_len = 0, write_sz;
+	int status = 0;
+
+	if (kmsg_is_charger_boot())
+		return;
+
+	if (!mutex_trylock(&kmsg_dump_bio_mutex))
+		return;
+
+	buf = vzalloc(buf_sz);
+	if (!buf) {
+		dump_kmsg_status = -ENOMEM;
+		mutex_unlock(&kmsg_dump_bio_mutex);
+		return;
+	}
+
+	hdr_len = scnprintf(buf, 64, "=== KMSG_DUMP_V62 ===\n");
+	pos_buf = hdr_len;
+	kmsg_dump_rewind(&iter);
+	while (pos_buf < buf_sz - 1024 &&
+	       kmsg_dump_get_line(&iter, true, buf + pos_buf,
+				  buf_sz - pos_buf - 1, &line_len)) {
+		pos_buf += line_len;
+	}
+
+	wait_for_device_probe();
+	write_sz = min_t(size_t, ALIGN(pos_buf + 1, PAGE_SIZE), buf_sz);
+	kmsg_write_boot_region(60ULL * 1024 * 1024, buf, write_sz, true, &status);
+
+	dump_kmsg_status = status;
+	vfree(buf);
+	mutex_unlock(&kmsg_dump_bio_mutex);
+}
+
+void kmsg_sync_checkpoint(const char *tag)
+{
+	const size_t scan_sz = 512 * 1024;
+	const size_t slot_max = 16 * 1024;
+	int seq, status = 0;
+	u32 slot;
+	u64 base_byte;
+	char *buf, *out_buf;
+	struct kmsg_dump_iter iter;
+	size_t hdr_len, pos_buf = 0, line_len = 0, tail_keep, write_sz;
+
+	if (in_atomic() || irqs_disabled() || kmsg_is_charger_boot())
+		return;
+
+	seq = atomic_inc_return(&kmsg_chkpt_seq);
+	pr_info(">>> [CHKPT #%d] %s <<<\n", seq, tag);
+
+	mutex_lock(&kmsg_dump_bio_mutex);
+	buf = vzalloc(scan_sz);
+	out_buf = vzalloc(slot_max);
+	if (!buf || !out_buf) {
+		vfree(buf);
+		vfree(out_buf);
+		mutex_unlock(&kmsg_dump_bio_mutex);
+		return;
+	}
+
+	kmsg_dump_rewind(&iter);
+	while (pos_buf < scan_sz - 1024 &&
+	       kmsg_dump_get_line(&iter, true, buf + pos_buf,
+				  scan_sz - pos_buf - 1, &line_len)) {
+		pos_buf += line_len;
+	}
+
+	hdr_len = scnprintf(out_buf, 256, "=== KMSG_CHKPT_V62 #%d (%s) ===\n",
+			    seq, tag);
+	tail_keep = min_t(size_t, pos_buf, slot_max - hdr_len - PAGE_SIZE);
+	memcpy(out_buf + hdr_len, buf + (pos_buf - tail_keep), tail_keep);
+	write_sz = min_t(size_t, ALIGN(hdr_len + tail_keep + 1, PAGE_SIZE), slot_max);
+
+	slot = (u32)(seq - 1) & 31U;
+	base_byte = (52ULL * 1024 * 1024) + ((u64)slot * 256ULL * 1024);
+	kmsg_write_boot_region(base_byte, out_buf, write_sz, false, &status);
+
+	vfree(out_buf);
+	vfree(buf);
+	mutex_unlock(&kmsg_dump_bio_mutex);
+}
+EXPORT_SYMBOL_GPL(kmsg_sync_checkpoint);
+
+static DECLARE_WORK(dump_kmsg_work, dump_kmsg_work_fn);
+
+static int dump_kmsg_to_boot_tail(void)
+{
+	dump_kmsg_status = -EAGAIN;
+	schedule_work(&dump_kmsg_work);
+	flush_work(&dump_kmsg_work);
+	return dump_kmsg_status;
+}
+
 SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
 		void __user *, arg)
 {
@@ -755,6 +947,9 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
 	mutex_lock(&system_transition_mutex);
 	switch (cmd) {
 	case LINUX_REBOOT_CMD_RESTART:
+		pr_emerg(">>> [REBOOT HOOK] RESTART comm=%s pid=%d <<<\n",
+			 current->comm, current->pid);
+		dump_kmsg_to_boot_tail();
 		kernel_restart(NULL);
 		break;
 
@@ -782,6 +977,24 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
 			break;
 		}
 		buffer[sizeof(buffer) - 1] = '\0';
+
+		{
+			int dump_rc;
+
+			pr_emerg(">>> [REBOOT HOOK] comm=%s pid=%d cmd='%s' <<<\n",
+				 current->comm, current->pid, buffer);
+			dump_rc = dump_kmsg_to_boot_tail();
+			if (!strncmp(buffer, "bootloader", 10)) {
+				if (dump_rc == -ENODEV) {
+					pr_emerg(">>> [REBOOT HOOK] UFS/boot devt=0; keeping '%s' <<<\n",
+						 buffer);
+				} else {
+					pr_emerg(">>> [REBOOT HOOK] dump_rc=%d; redirecting '%s' -> 'recovery' <<<\n",
+						 dump_rc, buffer);
+					strscpy(buffer, "recovery", sizeof(buffer));
+				}
+			}
+		}
 
 		kernel_restart(buffer);
 		break;
@@ -1315,10 +1528,31 @@ static const struct attribute_group reboot_attr_group = {
 	.attrs = reboot_attrs,
 };
 
+static int early_chkpt_step;
+static void early_chkpt_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(early_chkpt_work, early_chkpt_work_fn);
+
+static void early_chkpt_work_fn(struct work_struct *work)
+{
+	static const unsigned int next_ms[] = { 3000, 7000, 12000 };
+	static const char * const tags[] = {
+		"boot_1s", "boot_4s", "boot_11s", "boot_23s"
+	};
+	int step = early_chkpt_step++;
+
+	if (step < ARRAY_SIZE(tags))
+		kmsg_sync_checkpoint(tags[step]);
+	if (step < ARRAY_SIZE(next_ms))
+		schedule_delayed_work(&early_chkpt_work,
+				      msecs_to_jiffies(next_ms[step]));
+}
+
 static int __init reboot_ksysfs_init(void)
 {
 	struct kobject *reboot_kobj;
 	int ret;
+
+	schedule_delayed_work(&early_chkpt_work, msecs_to_jiffies(200));
 
 	reboot_kobj = kobject_create_and_add("reboot", kernel_kobj);
 	if (!reboot_kobj)

@@ -29,9 +29,13 @@
 #include <linux/of_fdt.h>
 #include <linux/efi.h>
 #include <linux/psci.h>
+#include <linux/arm-smccc.h>
 #include <linux/sched/task.h>
 #include <linux/scs.h>
 #include <linux/mm.h>
+#include <linux/io.h>
+#include <linux/timer.h>
+#include <linux/jiffies.h>
 
 #include <asm/acpi.h>
 #include <asm/fixmap.h>
@@ -279,6 +283,44 @@ u64 cpu_logical_map(unsigned int cpu)
 	return __cpu_logical_map[cpu];
 }
 
+static void __iomem *sdm660_wdt_base;
+static struct timer_list sdm660_wdt_timer;
+
+void qcom_sdm660_pet_watchdog(void)
+{
+	if (sdm660_wdt_base)
+		writel_relaxed(1, sdm660_wdt_base + 0x04);
+}
+EXPORT_SYMBOL(qcom_sdm660_pet_watchdog);
+
+static void sdm660_wdt_timer_fn(struct timer_list *t)
+{
+	qcom_sdm660_pet_watchdog();
+	mod_timer(&sdm660_wdt_timer, jiffies + 1 * HZ);
+}
+
+static int __init sdm660_wdt_keeper_init(void)
+{
+	sdm660_wdt_base = ioremap(0x17817000, 0x1000);
+	if (!sdm660_wdt_base) {
+		pr_err("Qualcomm SDM660: Failed to ioremap WDT at 0x17817000\n");
+		return -ENOMEM;
+	}
+	/* Reload bite time to max (32s) and pet */
+	writel_relaxed(0x000FFFFF, sdm660_wdt_base + 0x10);
+	writel_relaxed(0x000FFFFF, sdm660_wdt_base + 0x14);
+	writel_relaxed(1, sdm660_wdt_base + 0x04);
+	writel_relaxed(1, sdm660_wdt_base + 0x08);
+
+	timer_setup(&sdm660_wdt_timer, sdm660_wdt_timer_fn, 0);
+	mod_timer(&sdm660_wdt_timer, jiffies + 1 * HZ);
+	pr_info("Qualcomm SDM660: Watchdog keeper timer initialized (petting every 1s)\n");
+	return 0;
+}
+core_initcall(sdm660_wdt_keeper_init);
+
+
+
 void __init __no_sanitize_address setup_arch(char **cmdline_p)
 {
 	setup_initial_init_mm(_text, _etext, _edata, _end);
@@ -347,6 +389,43 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 	kasan_init();
 
 	request_standard_resources();
+
+	/* Clear Qualcomm / Samsung Download Mode and Upload Cause cookies in IMEM */
+	{
+		void __iomem *imem = early_ioremap(0x146bf000, 0x1000);
+		if (imem) {
+			writel_relaxed(0, imem + 0x01c); /* dload_type = 0 (Normal boot, NO DLOAD) */
+			writel_relaxed(0, imem + 0x0c8); /* diag_dload = 0 */
+			writel_relaxed(0, imem + 0x65c); /* restart_reason = 0 */
+			writel_relaxed(0, imem + 0x66c); /* upload_cause = 0 */
+			early_iounmap(imem, 0x1000);
+			pr_info("Qualcomm SDM660: Cleared IMEM Download Mode and Upload Cause cookies at 0x146bf000\n");
+		}
+	}
+
+	/* Disarm TrustZone SDI / watchdog debug path via QCOM SCM SMC (proven on v25) */
+	{
+		struct arm_smccc_res res;
+
+		arm_smccc_smc(0xc2000109, 1, 0, 0, 0, 0, 0, 0, &res);
+		pr_info("Qualcomm SDM660: TrustZone SDI watchdog debug disarmed via SMC (res0=%ld)\n",
+			res.a0);
+	}
+
+	/* Disarm Qualcomm SDM660 hardware watchdog armed by bootloader */
+	{
+		void __iomem *wdt = early_ioremap(0x17817000, 0x1000);
+		if (wdt) {
+			writel_relaxed(1, wdt + 0x08); /* WDT0_EN = 1 */
+			writel_relaxed(1, wdt + 0x04); /* WDT0_RST = 1 */
+			writel_relaxed(0x000FFFFF, wdt + 0x10); /* WDT_BARK_TIME = 20-bit MAX (32s) */
+			writel_relaxed(0x000FFFFF, wdt + 0x14); /* WDT_BITE_TIME = 20-bit MAX (32s) */
+			writel_relaxed(1, wdt + 0x04); /* WDT0_RST = 1 */
+			writel_relaxed(1, wdt + 0x08); /* WDT0_EN = 1 */
+			early_iounmap(wdt, 0x1000);
+			pr_info("Qualcomm SDM660: Hardware Apps Watchdog at 0x17817000 reloaded with 32s bite time in setup_arch!\n");
+		}
+	}
 
 	early_ioremap_reset();
 
