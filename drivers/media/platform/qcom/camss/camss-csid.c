@@ -695,6 +695,14 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 		if (!csid->testgen.enabled &&
 		    !media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]))
 			return -ENOLINK;
+	} else {
+		dev_info(csid->camss->dev,
+			 "CSID%u stop: irq=0x%08x pkts=%u ecc=%u crc=%u\n",
+			 csid->id,
+			 readl_relaxed(csid->base + 0x6c),
+			 readl_relaxed(csid->base + 0x98),
+			 readl_relaxed(csid->base + 0x9c),
+			 readl_relaxed(csid->base + 0xa0));
 	}
 
 	if (csid->phy.need_vc_update) {

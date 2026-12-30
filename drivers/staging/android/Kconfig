@@ -16,3 +16,11 @@ config ASHMEM_C
 	help
 	  C implementation of Android /dev/ashmem misc device for toolchains
 	  without Rust enabled.
+
+config ION_COMPAT
+	bool "Enable legacy /dev/ion compat shim over dma_heap"
+	depends on DMABUF_HEAPS && DMABUF_HEAPS_SYSTEM
+	default y
+	help
+	  Exposes /dev/ion translating legacy ION IOCTLs onto DMA-BUF system
+	  heaps for proprietary userspace graphics and media blobs.

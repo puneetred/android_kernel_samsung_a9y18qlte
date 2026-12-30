@@ -450,7 +450,8 @@ static void csiphy_gen1_config_lanes(struct csiphy_device *csiphy,
 			l = c->data[i].pos * 2;
 
 		val = CSIPHY_3PH_LNn_CFG1_SWI_REC_DLY_PRG;
-		val |= 0x17;
+		if (l != 7)
+			val |= 0x17;
 		writel_relaxed(val, csiphy->base + CSIPHY_3PH_LNn_CFG1(l));
 
 		val = CSIPHY_3PH_LNn_CFG2_LP_REC_EN_INT;
@@ -459,8 +460,9 @@ static void csiphy_gen1_config_lanes(struct csiphy_device *csiphy,
 		val = settle_cnt;
 		writel_relaxed(val, csiphy->base + CSIPHY_3PH_LNn_CFG3(l));
 
-		val = CSIPHY_3PH_LNn_CFG5_T_HS_DTERM |
-			CSIPHY_3PH_LNn_CFG5_HS_REC_EQ_FQ_INT;
+		val = CSIPHY_3PH_LNn_CFG5_HS_REC_EQ_FQ_INT;
+		if (csiphy->camss->res->version != CAMSS_660)
+			val |= CSIPHY_3PH_LNn_CFG5_T_HS_DTERM;
 		writel_relaxed(val, csiphy->base + CSIPHY_3PH_LNn_CFG5(l));
 
 		val = CSIPHY_3PH_LNn_CFG6_SWI_FORCE_INIT_EXIT;
@@ -469,8 +471,9 @@ static void csiphy_gen1_config_lanes(struct csiphy_device *csiphy,
 		val = CSIPHY_3PH_LNn_CFG7_SWI_T_INIT;
 		writel_relaxed(val, csiphy->base + CSIPHY_3PH_LNn_CFG7(l));
 
-		val = CSIPHY_3PH_LNn_CFG8_SWI_SKIP_WAKEUP |
-			CSIPHY_3PH_LNn_CFG8_SKEW_FILTER_ENABLE;
+		val = CSIPHY_3PH_LNn_CFG8_SWI_SKIP_WAKEUP;
+		if (csiphy->camss->res->version != CAMSS_660)
+			val |= CSIPHY_3PH_LNn_CFG8_SKEW_FILTER_ENABLE;
 		writel_relaxed(val, csiphy->base + CSIPHY_3PH_LNn_CFG8(l));
 
 		val = CSIPHY_3PH_LNn_CFG9_SWI_T_WAKEUP;
@@ -488,7 +491,7 @@ static void csiphy_gen1_config_lanes(struct csiphy_device *csiphy,
 	writel_relaxed(val, csiphy->base + CSIPHY_3PH_LNn_CFG1(l));
 
 	if (csiphy->camss->res->version == CAMSS_660)
-		val = CSIPHY_3PH_LNn_CFG4_T_HS_CLK_MISS_660;
+		val = 0xff;
 	else
 		val = CSIPHY_3PH_LNn_CFG4_T_HS_CLK_MISS;
 	writel_relaxed(val, csiphy->base + CSIPHY_3PH_LNn_CFG4(l));
@@ -587,8 +590,18 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 	val = CSIPHY_3PH_CMN_CSI_COMMON_CTRL6_COMMON_PWRDN_B;
 	writel_relaxed(val, csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(6));
 
-	val = 0x02;
+	if (csiphy->camss->res->version == CAMSS_660)
+		val = cfg->combo_mode ? 0x02 : 0x06;
+	else
+		val = 0x02;
 	writel_relaxed(val, csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(7));
+	if (csiphy->camss->res->version == CAMSS_660)
+		usleep_range(10, 15);
+
+	dev_info(csiphy->camss->dev,
+		 "CSIPHY%u enable: freq=%lld timer=%u settle=%u mask=0x%x combo=%u\n",
+		 csiphy->id, link_freq, csiphy->timer_clk_rate, settle_cnt,
+		 lane_mask, cfg->combo_mode);
 
 	val = 0x00;
 	writel_relaxed(val, csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(0));
@@ -606,6 +619,17 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 static void csiphy_lanes_disable(struct csiphy_device *csiphy,
 				 struct csiphy_config *cfg)
 {
+	dev_info(csiphy->camss->dev,
+		 "CSIPHY%u stop: st0=%02x st1=%02x st2=%02x st3=%02x ctrl5=%02x ctrl6=%02x ctrl7=%02x\n",
+		 csiphy->id,
+		 readl_relaxed(csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_STATUSn(0)),
+		 readl_relaxed(csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_STATUSn(1)),
+		 readl_relaxed(csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_STATUSn(2)),
+		 readl_relaxed(csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_STATUSn(3)),
+		 readl_relaxed(csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(5)),
+		 readl_relaxed(csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(6)),
+		 readl_relaxed(csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(7)));
+
 	writel_relaxed(0, csiphy->base +
 			  CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(5));
 

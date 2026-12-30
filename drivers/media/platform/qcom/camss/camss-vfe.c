@@ -601,8 +601,12 @@ void vfe_pm_domain_off(struct vfe_device *vfe)
 	if (!vfe->genpd)
 		return;
 
-	device_link_del(vfe->genpd_link);
-	vfe->genpd_link = NULL;
+	mutex_lock(&vfe->genpd_lock);
+	if (vfe->genpd_count > 0 && --vfe->genpd_count == 0 && vfe->genpd_link) {
+		device_link_del(vfe->genpd_link);
+		vfe->genpd_link = NULL;
+	}
+	mutex_unlock(&vfe->genpd_lock);
 }
 
 /*
@@ -612,18 +616,28 @@ void vfe_pm_domain_off(struct vfe_device *vfe)
 int vfe_pm_domain_on(struct vfe_device *vfe)
 {
 	struct camss *camss = vfe->camss;
+	int ret = 0;
 
 	if (!vfe->genpd)
 		return 0;
 
-	vfe->genpd_link = device_link_add(camss->dev, vfe->genpd,
-					  DL_FLAG_STATELESS |
-					  DL_FLAG_PM_RUNTIME |
-					  DL_FLAG_RPM_ACTIVE);
-	if (!vfe->genpd_link)
-		return -EINVAL;
+	mutex_lock(&vfe->genpd_lock);
+	if (vfe->genpd_count == 0) {
+		vfe->genpd_link = device_link_add(camss->dev, vfe->genpd,
+						  DL_FLAG_STATELESS |
+						  DL_FLAG_PM_RUNTIME |
+						  DL_FLAG_RPM_ACTIVE);
+		if (!vfe->genpd_link) {
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+	}
+	vfe->genpd_count++;
 
-	return 0;
+out_unlock:
+	mutex_unlock(&vfe->genpd_lock);
+
+	return ret;
 }
 
 static int vfe_match_clock_names(struct vfe_device *vfe,
@@ -1592,6 +1606,9 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 
 	mutex_init(&vfe->power_lock);
 	vfe->power_count = 0;
+
+	mutex_init(&vfe->genpd_lock);
+	vfe->genpd_count = 0;
 
 	mutex_init(&vfe->stream_lock);
 	vfe->stream_count = 0;

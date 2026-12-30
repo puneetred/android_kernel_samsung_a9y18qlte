@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config QCOM_KGSL
+	tristate "Qualcomm 3D Graphics driver"
+	default n
+	depends on ARCH_QCOM
+	select GENERIC_ALLOCATOR
+	select FW_LOADER
+	select PM_DEVFREQ
+	select DEVFREQ_GOV_SIMPLE_ONDEMAND
+	select DEVFREQ_GOV_PERFORMANCE
+	select IOMMU_IO_PGTABLE_LPAE
+	select SYNC_FILE
+	select QCOM_MDT_LOADER
+	select INTERCONNECT
+	help
+	  3D graphics driver for the Adreno family of GPUs from Qualcomm.
+	  Required to use hardware accelerated OpenGL, Vulkan and OpenCL on
+	  Qualcomm targets.
+
+config QCOM_KGSL_IOMMU
+	bool
+	default y if QCOM_KGSL && ARM_SMMU
+
+config QCOM_ADRENO_DEFAULT_GOVERNOR
+	string "devfreq governor for the adreno core"
+	default "simple_ondemand"
+	depends on QCOM_KGSL

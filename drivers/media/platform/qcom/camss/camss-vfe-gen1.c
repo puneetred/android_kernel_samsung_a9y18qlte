@@ -49,7 +49,13 @@ static int vfe_disable_output(struct vfe_line *line)
 
 	time = wait_for_completion_timeout(&output->sof, msecs_to_jiffies(VFE_NEXT_SOF_MS));
 	if (!time)
-		dev_err(vfe->camss->dev, "VFE sof timeout\n");
+		dev_err(vfe->camss->dev,
+			"VFE%u line%u sof timeout (irq0=0x%08x irq1=0x%08x rdi0=0x%08x viol=0x%08x)\n",
+			vfe->id, line->id,
+			readl_relaxed(vfe->base + 0x6c),
+			readl_relaxed(vfe->base + 0x70),
+			readl_relaxed(vfe->base + 0x46c),
+			readl_relaxed(vfe->base + 0x7c));
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	for (i = 0; i < output->wm_num; i++)

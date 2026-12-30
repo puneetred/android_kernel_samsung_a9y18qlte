@@ -366,7 +366,7 @@ static const struct camss_subdev_resources csiphy_res_660[] = {
 				{ 0 },
 				{ 0 },
 				{ 100000000, 200000000, 269333333 },
-				{ 0 } },
+				{ 100000000, 200000000, 269333333 } },
 		.reg = { "csiphy0", "csiphy0_clk_mux" },
 		.interrupt = { "csiphy0" },
 		.csiphy = {
@@ -384,7 +384,7 @@ static const struct camss_subdev_resources csiphy_res_660[] = {
 				{ 0 },
 				{ 0 },
 				{ 100000000, 200000000, 269333333 },
-				{ 0 } },
+				{ 100000000, 200000000, 269333333 } },
 		.reg = { "csiphy1", "csiphy1_clk_mux" },
 		.interrupt = { "csiphy1" },
 		.csiphy = {
@@ -402,7 +402,7 @@ static const struct camss_subdev_resources csiphy_res_660[] = {
 				{ 0 },
 				{ 0 },
 				{ 100000000, 200000000, 269333333 },
-				{ 0 } },
+				{ 100000000, 200000000, 269333333 } },
 		.reg = { "csiphy2", "csiphy2_clk_mux" },
 		.interrupt = { "csiphy2" },
 		.csiphy = {
@@ -536,9 +536,8 @@ static const struct camss_subdev_resources vfe_res_660[] = {
 		.clock_rate = { { 0 },
 				{ 0 },
 				{ 0 },
-				{ 120000000, 200000000, 256000000,
-				  300000000, 404000000, 480000000,
-				  540000000, 576000000 },
+				{ 404000000, 480000000, 540000000,
+				  576000000 },
 				{ 0 },
 				{ 0 },
 				{ 0 },
@@ -564,9 +563,8 @@ static const struct camss_subdev_resources vfe_res_660[] = {
 		.clock_rate = { { 0 },
 				{ 0 },
 				{ 0 },
-				{ 120000000, 200000000, 256000000,
-				  300000000, 404000000, 480000000,
-				  540000000, 576000000 },
+				{ 404000000, 480000000, 540000000,
+				  576000000 },
 				{ 0 },
 				{ 0 },
 				{ 0 },
@@ -2236,7 +2234,8 @@ static int camss_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	if (camss->res->version == CAMSS_8x16 ||
-	    camss->res->version == CAMSS_8x96) {
+	    camss->res->version == CAMSS_8x96 ||
+	    camss->res->version == CAMSS_660) {
 		camss->ispif = devm_kcalloc(dev, 1, sizeof(*camss->ispif), GFP_KERNEL);
 		if (!camss->ispif)
 			return -ENOMEM;

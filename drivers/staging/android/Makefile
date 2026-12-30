@@ -4,3 +4,4 @@ ccflags-y += -I$(src)			# needed for trace events
 obj-$(CONFIG_ASHMEM)		+= ashmem.o
 ashmem-objs += ashmem.o ashmem_exports.o
 obj-$(CONFIG_ASHMEM_C)		+= ashmem_c.o
+obj-$(CONFIG_ION_COMPAT)	+= ion_compat.o

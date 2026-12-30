@@ -102,6 +102,31 @@ static u32 crtc_flush(struct drm_crtc *crtc, u32 flush_mask)
 	return mdp5_ctl_commit(ctl, pipeline, flush_mask, start);
 }
 
+#define MDP5_LM_BLEND_COLOR_OUT_FG_ALPHA_MASK ( \
+	MDP5_LM_BLEND_COLOR_OUT_STAGE0_FG_ALPHA | \
+	MDP5_LM_BLEND_COLOR_OUT_STAGE1_FG_ALPHA | \
+	MDP5_LM_BLEND_COLOR_OUT_STAGE2_FG_ALPHA | \
+	MDP5_LM_BLEND_COLOR_OUT_STAGE3_FG_ALPHA | \
+	MDP5_LM_BLEND_COLOR_OUT_STAGE4_FG_ALPHA | \
+	MDP5_LM_BLEND_COLOR_OUT_STAGE5_FG_ALPHA | \
+	MDP5_LM_BLEND_COLOR_OUT_STAGE6_FG_ALPHA)
+
+static inline u32 mdp5_ctl_flush_mask_dspp(int dspp)
+{
+	switch (dspp) {
+	case 0:
+		return MDP5_CTL_FLUSH_DSPP0;
+	case 1:
+		return MDP5_CTL_FLUSH_DSPP1;
+	case 2:
+		return MDP5_CTL_FLUSH_DSPP2;
+	case 3:
+		return MDP5_CTL_FLUSH_DSPP3;
+	default:
+		return 0;
+	}
+}
+
 /*
  * flush updates, to make sure hw is updated to new scanout fb,
  * so that we can safely queue unref to current fb (ie. next
@@ -126,10 +151,13 @@ static u32 crtc_flush_all(struct drm_crtc *crtc)
 
 	mixer = mdp5_cstate->pipeline.mixer;
 	flush_mask |= mdp_ctl_flush_mask_lm(mixer->lm);
+	flush_mask |= mdp5_ctl_flush_mask_dspp(mixer->dspp);
 
 	r_mixer = mdp5_cstate->pipeline.r_mixer;
-	if (r_mixer)
+	if (r_mixer) {
 		flush_mask |= mdp_ctl_flush_mask_lm(r_mixer->lm);
+		flush_mask |= mdp5_ctl_flush_mask_dspp(r_mixer->dspp);
+	}
 
 	return crtc_flush(crtc, flush_mask);
 }
@@ -344,10 +372,12 @@ static void blend_setup(struct drm_crtc *crtc)
 	}
 
 	val = mdp5_read(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(lm));
+	val &= ~MDP5_LM_BLEND_COLOR_OUT_FG_ALPHA_MASK;
 	mdp5_write(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(lm),
 		   val | mixer_op_mode);
 	if (r_mixer) {
 		val = mdp5_read(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(r_lm));
+		val &= ~MDP5_LM_BLEND_COLOR_OUT_FG_ALPHA_MASK;
 		mdp5_write(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(r_lm),
 			   val | mixer_op_mode);
 	}
@@ -380,6 +410,11 @@ static void mdp5_crtc_mode_set_nofb(struct drm_crtc *crtc)
 	mixer_width = mode->hdisplay;
 	if (r_mixer)
 		mixer_width /= 2;
+
+	if (mixer->dspp >= 0)
+		mdp5_write(mdp5_kms, REG_MDP5_DSPP_OP_MODE(mixer->dspp), 0);
+	if (r_mixer && r_mixer->dspp >= 0)
+		mdp5_write(mdp5_kms, REG_MDP5_DSPP_OP_MODE(r_mixer->dspp), 0);
 
 	spin_lock_irqsave(&mdp5_crtc->lm_lock, flags);
 	mdp5_write(mdp5_kms, REG_MDP5_LM_OUT_SIZE(lm),

@@ -1019,6 +1019,7 @@ bool msm_disp_drv_should_bind(struct device *dev, bool dpu_driver)
  * Fow now, we just hunt for all the possible gpus that we support, and add them
  * as components.
  */
+#if !IS_ENABLED(CONFIG_QCOM_KGSL)
 static const struct of_device_id msm_gpu_match[] = {
 	{ .compatible = "qcom,adreno" },
 	{ .compatible = "qcom,adreno-3xx" },
@@ -1043,6 +1044,7 @@ static int add_gpu_components(struct device *dev,
 
 	return 0;
 }
+#endif
 
 static int msm_drm_bind(struct device *dev)
 {
@@ -1082,9 +1084,11 @@ int msm_drv_probe(struct device *master_dev,
 			return ret;
 	}
 
+#if !IS_ENABLED(CONFIG_QCOM_KGSL)
 	ret = add_gpu_components(master_dev, &match);
 	if (ret)
 		return ret;
+#endif
 
 	/* on all devices that I am aware of, iommu's which can map
 	 * any address the cpu can see are used:
@@ -1134,7 +1138,9 @@ static int __init msm_drm_register(void)
 	msm_dsi_register();
 	msm_hdmi_register();
 	msm_dp_register();
+#if !IS_ENABLED(CONFIG_QCOM_KGSL)
 	adreno_register();
+#endif
 	msm_mdp4_register();
 	msm_mdss_register();
 	return platform_driver_register(&msm_platform_driver);
@@ -1148,7 +1154,9 @@ static void __exit msm_drm_unregister(void)
 	msm_mdp4_unregister();
 	msm_dp_unregister();
 	msm_hdmi_unregister();
+#if !IS_ENABLED(CONFIG_QCOM_KGSL)
 	adreno_unregister();
+#endif
 	msm_dsi_unregister();
 	msm_mdp_unregister();
 	msm_dpu_unregister();

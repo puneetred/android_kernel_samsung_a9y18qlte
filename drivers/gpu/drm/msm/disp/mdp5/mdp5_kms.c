@@ -533,7 +533,7 @@ static int mdp5_kms_init(struct drm_device *dev)
 		mdp5_write(mdp5_kms, REG_MDP5_INTF_FRAME_LINE_COUNT_EN(i), 0x3);
 	}
 	if (!strcmp(config->hw->name, "sdm660")) {
-		/* Ensure bootloader splash cannot leave QSEED3/CSC_10 active on VIG pipes. */
+		/* Ensure bootloader splash cannot leave QSEED3/CSC_10/DSPP active. */
 		for (i = 0; i < config->hw->pipe_vig.count; i++) {
 			u32 vbase = config->hw->pipe_vig.base[i];
 
@@ -542,6 +542,8 @@ static int mdp5_kms_init(struct drm_device *dev)
 			mdp5_write(mdp5_kms, vbase + 0xa04, 0);
 			mdp5_write(mdp5_kms, vbase + 0x1a00, 0);
 		}
+		for (i = 0; i < config->hw->dspp.count; i++)
+			mdp5_write(mdp5_kms, config->hw->dspp.base[i], 0);
 	}
 	mdelay(16);
 
