@@ -762,6 +762,15 @@ static void mdp5_hwpipe_mode_set(struct mdp5_kms *mdp5_kms,
 	bool has_pe = hwpipe->caps & MDP_PIPE_CAP_SW_PIX_EXT;
 	const struct msm_format *format =
 			msm_framebuffer_format(fb);
+	const struct mdp5_cfg_hw *hw_cfg = mdp5_cfg_get_hw_config(mdp5_kms->cfg);
+	bool is_sdm660 = hw_cfg && !strcmp(hw_cfg->name, "sdm660");
+	/*
+	 * SDM660 (MDP v3.2) matches stock 4.4 mdss_mdp_pipe.c:2136 — SRCC3_EN
+	 * (BIT(8)) must stay cleared for interleaved RGB formats or alpha fetch
+	 * breaks on multi-plane blending.
+	 */
+	bool srcc3_en = format->alpha_enable &&
+			!(is_sdm660 && format->fetch_type == MDP_PLANE_INTERLEAVED);
 
 	mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC_IMG_SIZE(pipe),
 			MDP5_PIPE_SRC_IMG_SIZE_WIDTH(src_img_w) |
@@ -788,7 +797,7 @@ static void mdp5_hwpipe_mode_set(struct mdp5_kms *mdp5_kms,
 			MDP5_PIPE_SRC_FORMAT_R_BPC(format->bpc_r_cr) |
 			MDP5_PIPE_SRC_FORMAT_G_BPC(format->bpc_g_y) |
 			MDP5_PIPE_SRC_FORMAT_B_BPC(format->bpc_b_cb) |
-			COND(format->alpha_enable, MDP5_PIPE_SRC_FORMAT_ALPHA_ENABLE) |
+			COND(srcc3_en, MDP5_PIPE_SRC_FORMAT_ALPHA_ENABLE) |
 			MDP5_PIPE_SRC_FORMAT_CPP(format->bpp - 1) |
 			MDP5_PIPE_SRC_FORMAT_UNPACK_COUNT(format->unpack_count - 1) |
 			COND(format->flags & MSM_FORMAT_FLAG_UNPACK_TIGHT,
@@ -807,6 +816,21 @@ static void mdp5_hwpipe_mode_set(struct mdp5_kms *mdp5_kms,
 			(vflip ? MDP5_PIPE_SRC_OP_MODE_FLIP_UD : 0) |
 			COND(has_pe, MDP5_PIPE_SRC_OP_MODE_SW_PIX_EXT_OVERRIDE) |
 			MDP5_PIPE_SRC_OP_MODE_BWC(BWC_LOSSLESS));
+
+	/*
+	 * QSEED3 v1.2 on SDM660 VIG pipes requires SCALER_BIT_WIDTH (8-bit
+	 * non-DX) and SCALER_ALPHA_EN even when scaling is bypassed, or alpha
+	 * is zeroed before reaching the Layer Mixer.
+	 */
+	if (is_sdm660 && (pipe == SSPP_VIG0 || pipe == SSPP_VIG1)) {
+		u32 qseed3_op = BIT(14); /* SCALER_BIT_WIDTH */
+
+		if (MSM_FORMAT_IS_YUV(format))
+			qseed3_op |= BIT(12); /* SCALER_COLOR_SPACE */
+		if (format->alpha_enable)
+			qseed3_op |= BIT(10); /* SCALER_ALPHA_EN */
+		mdp5_write(mdp5_kms, hwpipe->reg_offset + 0xa04, qseed3_op);
+	}
 
 	/* not using secure mode: */
 	mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC_ADDR_SW_STATUS(pipe), 0);

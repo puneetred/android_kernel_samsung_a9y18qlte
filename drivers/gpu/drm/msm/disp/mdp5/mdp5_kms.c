@@ -533,17 +533,41 @@ static int mdp5_kms_init(struct drm_device *dev)
 		mdp5_write(mdp5_kms, REG_MDP5_INTF_FRAME_LINE_COUNT_EN(i), 0x3);
 	}
 	if (!strcmp(config->hw->name, "sdm660")) {
-		/* Ensure bootloader splash cannot leave QSEED3/CSC_10/DSPP active. */
+		u32 lm0_pre = mdp5_read(mdp5_kms, config->hw->lm.base[0]);
+		u32 dspp0_pre = mdp5_read(mdp5_kms, config->hw->dspp.base[0]);
+		u32 ad0_pre = config->hw->ad.count ?
+			mdp5_read(mdp5_kms, config->hw->ad.base[0]) : 0;
+		u32 vig0_op = mdp5_read(mdp5_kms, config->hw->pipe_vig.base[0] + 0x200);
+		u32 vig0_204 = mdp5_read(mdp5_kms, config->hw->pipe_vig.base[0] + 0x204);
+		u32 vig0_a04 = mdp5_read(mdp5_kms, config->hw->pipe_vig.base[0] + 0xa04);
+		u32 vig0_csc = mdp5_read(mdp5_kms, config->hw->pipe_vig.base[0] + 0x1a00);
+		u32 dma0_op = config->hw->pipe_dma.count ?
+			mdp5_read(mdp5_kms, config->hw->pipe_dma.base[0] + 0x030) : 0;
+
+		DRM_DEV_INFO(&pdev->dev,
+			     "sdm660 PP pre-clear: LM0=0x%08x DSPP0=0x%08x AD0=0x%08x VIG0(200/204/a04/1a00)=%08x/%08x/%08x/%08x DMA0_SRC_OP=0x%08x\n",
+			     lm0_pre, dspp0_pre, ad0_pre,
+			     vig0_op, vig0_204, vig0_a04, vig0_csc, dma0_op);
+
+		/* Ensure bootloader splash cannot leave QSEED3/CSC_10/LM_GC/DSPP/AD active. */
 		for (i = 0; i < config->hw->pipe_vig.count; i++) {
 			u32 vbase = config->hw->pipe_vig.base[i];
 
 			mdp5_write(mdp5_kms, vbase + 0x200, 0);
 			mdp5_write(mdp5_kms, vbase + 0x204, 0);
-			mdp5_write(mdp5_kms, vbase + 0xa04, 0);
+			/* QSEED3_OP_MODE: SCALER_BIT_WIDTH (8-bit non-DX) | SCALER_ALPHA_EN */
+			mdp5_write(mdp5_kms, vbase + 0xa04, BIT(14) | BIT(10));
 			mdp5_write(mdp5_kms, vbase + 0x1a00, 0);
+		}
+		for (i = 0; i < config->hw->lm.count; i++) {
+			u32 lm_val = mdp5_read(mdp5_kms, config->hw->lm.base[i]);
+
+			mdp5_write(mdp5_kms, config->hw->lm.base[i], lm_val & ~BIT(0));
 		}
 		for (i = 0; i < config->hw->dspp.count; i++)
 			mdp5_write(mdp5_kms, config->hw->dspp.base[i], 0);
+		for (i = 0; i < config->hw->ad.count; i++)
+			mdp5_write(mdp5_kms, config->hw->ad.base[i], 0x101);
 	}
 	mdelay(16);
 

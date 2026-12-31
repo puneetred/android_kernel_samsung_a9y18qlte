@@ -372,12 +372,12 @@ static void blend_setup(struct drm_crtc *crtc)
 	}
 
 	val = mdp5_read(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(lm));
-	val &= ~MDP5_LM_BLEND_COLOR_OUT_FG_ALPHA_MASK;
+	val &= ~(MDP5_LM_BLEND_COLOR_OUT_FG_ALPHA_MASK | BIT(0));
 	mdp5_write(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(lm),
 		   val | mixer_op_mode);
 	if (r_mixer) {
 		val = mdp5_read(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(r_lm));
-		val &= ~MDP5_LM_BLEND_COLOR_OUT_FG_ALPHA_MASK;
+		val &= ~(MDP5_LM_BLEND_COLOR_OUT_FG_ALPHA_MASK | BIT(0));
 		mdp5_write(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(r_lm),
 			   val | mixer_op_mode);
 	}
@@ -411,35 +411,68 @@ static void mdp5_crtc_mode_set_nofb(struct drm_crtc *crtc)
 	if (r_mixer)
 		mixer_width /= 2;
 
-	if (mixer->dspp >= 0)
-		mdp5_write(mdp5_kms, REG_MDP5_DSPP_OP_MODE(mixer->dspp), 0);
-	if (r_mixer && r_mixer->dspp >= 0)
-		mdp5_write(mdp5_kms, REG_MDP5_DSPP_OP_MODE(r_mixer->dspp), 0);
+	{
+		const struct mdp5_cfg_hw *hw_cfg = mdp5_cfg_get_hw_config(mdp5_kms->cfg);
+		static bool pp_logged;
+		int i;
 
-	spin_lock_irqsave(&mdp5_crtc->lm_lock, flags);
-	mdp5_write(mdp5_kms, REG_MDP5_LM_OUT_SIZE(lm),
-			MDP5_LM_OUT_SIZE_WIDTH(mixer_width) |
-			MDP5_LM_OUT_SIZE_HEIGHT(mode->vdisplay));
+		if (!strcmp(hw_cfg->name, "sdm660")) {
+			for (i = 0; i < hw_cfg->pipe_vig.count; i++) {
+				u32 vbase = hw_cfg->pipe_vig.base[i];
 
-	/* Assign mixer to LEFT side in source split mode */
-	val = mdp5_read(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(lm));
-	val &= ~MDP5_LM_BLEND_COLOR_OUT_SPLIT_LEFT_RIGHT;
-	mdp5_write(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(lm), val);
+				mdp5_write(mdp5_kms, vbase + 0x200, 0);
+				mdp5_write(mdp5_kms, vbase + 0x204, 0);
+				/* QSEED3_OP_MODE: SCALER_BIT_WIDTH (8-bit non-DX) | SCALER_ALPHA_EN */
+				mdp5_write(mdp5_kms, vbase + 0xa04, BIT(14) | BIT(10));
+				mdp5_write(mdp5_kms, vbase + 0x1a00, 0);
+			}
+			for (i = 0; i < hw_cfg->ad.count; i++)
+				mdp5_write(mdp5_kms, hw_cfg->ad.base[i], 0x101);
+		}
 
-	if (r_mixer) {
-		u32 r_lm = r_mixer->lm;
+		if (mixer->dspp >= 0)
+			mdp5_write(mdp5_kms, REG_MDP5_DSPP_OP_MODE(mixer->dspp), 0);
+		if (r_mixer && r_mixer->dspp >= 0)
+			mdp5_write(mdp5_kms, REG_MDP5_DSPP_OP_MODE(r_mixer->dspp), 0);
 
-		mdp5_write(mdp5_kms, REG_MDP5_LM_OUT_SIZE(r_lm),
-			   MDP5_LM_OUT_SIZE_WIDTH(mixer_width) |
-			   MDP5_LM_OUT_SIZE_HEIGHT(mode->vdisplay));
+		spin_lock_irqsave(&mdp5_crtc->lm_lock, flags);
+		mdp5_write(mdp5_kms, REG_MDP5_LM_OUT_SIZE(lm),
+				MDP5_LM_OUT_SIZE_WIDTH(mixer_width) |
+				MDP5_LM_OUT_SIZE_HEIGHT(mode->vdisplay));
 
-		/* Assign mixer to RIGHT side in source split mode */
-		val = mdp5_read(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(r_lm));
-		val |= MDP5_LM_BLEND_COLOR_OUT_SPLIT_LEFT_RIGHT;
-		mdp5_write(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(r_lm), val);
+		/* Assign mixer to LEFT side in source split mode and clear LM_GC_LUT_EN (BIT 0) */
+		val = mdp5_read(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(lm));
+		val &= ~(MDP5_LM_BLEND_COLOR_OUT_SPLIT_LEFT_RIGHT | BIT(0));
+		mdp5_write(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(lm), val);
+
+		if (r_mixer) {
+			u32 r_lm = r_mixer->lm;
+
+			mdp5_write(mdp5_kms, REG_MDP5_LM_OUT_SIZE(r_lm),
+				   MDP5_LM_OUT_SIZE_WIDTH(mixer_width) |
+				   MDP5_LM_OUT_SIZE_HEIGHT(mode->vdisplay));
+
+			/* Assign mixer to RIGHT side in source split mode and clear LM_GC_LUT_EN (BIT 0) */
+			val = mdp5_read(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(r_lm));
+			val &= ~BIT(0);
+			val |= MDP5_LM_BLEND_COLOR_OUT_SPLIT_LEFT_RIGHT;
+			mdp5_write(mdp5_kms, REG_MDP5_LM_BLEND_COLOR_OUT(r_lm), val);
+		}
+
+		spin_unlock_irqrestore(&mdp5_crtc->lm_lock, flags);
+
+		if (!pp_logged && !strcmp(hw_cfg->name, "sdm660")) {
+			pp_logged = true;
+			dev_info(crtc->dev->dev,
+				 "sdm660 PP post-clear: LM0=0x%08x DSPP0=0x%08x AD0=0x%08x VIG0(200/1a00)=%08x/%08x DMA0_SRC_OP=0x%08x\n",
+				 mdp5_read(mdp5_kms, hw_cfg->lm.base[0]),
+				 mdp5_read(mdp5_kms, hw_cfg->dspp.base[0]),
+				 hw_cfg->ad.count ? mdp5_read(mdp5_kms, hw_cfg->ad.base[0]) : 0,
+				 mdp5_read(mdp5_kms, hw_cfg->pipe_vig.base[0] + 0x200),
+				 mdp5_read(mdp5_kms, hw_cfg->pipe_vig.base[0] + 0x1a00),
+				 hw_cfg->pipe_dma.count ? mdp5_read(mdp5_kms, hw_cfg->pipe_dma.base[0] + 0x030) : 0);
+		}
 	}
-
-	spin_unlock_irqrestore(&mdp5_crtc->lm_lock, flags);
 }
 
 static struct drm_encoder *get_encoder_from_crtc(struct drm_crtc *crtc)
