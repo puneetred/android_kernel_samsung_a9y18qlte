@@ -87,49 +87,57 @@
 
 &CPU0 {
 	compatible = "qcom,kryo260";
-	capacity-dmips-mhz = <1024>;
+	capacity-dmips-mhz = <640>;
+	dynamic-power-coefficient = <150>;
 	/delete-property/ operating-points-v2;
 };
 
 &CPU1 {
 	compatible = "qcom,kryo260";
-	capacity-dmips-mhz = <1024>;
+	capacity-dmips-mhz = <640>;
+	dynamic-power-coefficient = <150>;
 	/delete-property/ operating-points-v2;
 };
 
 &CPU2 {
 	compatible = "qcom,kryo260";
-	capacity-dmips-mhz = <1024>;
+	capacity-dmips-mhz = <640>;
+	dynamic-power-coefficient = <150>;
 	/delete-property/ operating-points-v2;
 };
 
 &CPU3 {
 	compatible = "qcom,kryo260";
-	capacity-dmips-mhz = <1024>;
+	capacity-dmips-mhz = <640>;
+	dynamic-power-coefficient = <150>;
 	/delete-property/ operating-points-v2;
 };
 
 &CPU4 {
 	compatible = "qcom,kryo260";
-	capacity-dmips-mhz = <640>;
+	capacity-dmips-mhz = <1024>;
+	dynamic-power-coefficient = <450>;
 	/delete-property/ operating-points-v2;
 };
 
 &CPU5 {
 	compatible = "qcom,kryo260";
-	capacity-dmips-mhz = <640>;
+	capacity-dmips-mhz = <1024>;
+	dynamic-power-coefficient = <450>;
 	/delete-property/ operating-points-v2;
 };
 
 &CPU6 {
 	compatible = "qcom,kryo260";
-	capacity-dmips-mhz = <640>;
+	capacity-dmips-mhz = <1024>;
+	dynamic-power-coefficient = <450>;
 	/delete-property/ operating-points-v2;
 };
 
 &CPU7 {
 	compatible = "qcom,kryo260";
-	capacity-dmips-mhz = <640>;
+	capacity-dmips-mhz = <1024>;
+	dynamic-power-coefficient = <450>;
 	/delete-property/ operating-points-v2;
 };
 

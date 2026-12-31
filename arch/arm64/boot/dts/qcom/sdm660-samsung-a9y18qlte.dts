@@ -799,6 +799,10 @@
 		vccq2-supply = <&vreg_l8a_1p8>;
 		vcc-max-microamp = <500000>;
 		vccq2-max-microamp = <600000>;
+
+		interconnects = <&a2noc MASTER_UFS &bimc SLAVE_EBI>,
+				<&gnoc MASTER_APSS_PROC &cnoc SLAVE_UFS_CFG>;
+		interconnect-names = "ufs-ddr", "cpu-ufs";
 	};
 
 	ufsphy: phy@1da7000 {
@@ -841,6 +845,8 @@
 		clocks = <&gcc HMSS_GPLL0_CLK_SRC>,
 			 <&gcc GCC_HMSS_RBCPR_CLK>;
 		clock-names = "aux", "rbcpr";
+		interconnects = <&bimc MASTER_GNOC_BIMC &bimc SLAVE_EBI>;
+		interconnect-names = "ddr";
 	};
 
 	wifi@18800000 {

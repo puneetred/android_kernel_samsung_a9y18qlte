@@ -13,12 +13,14 @@
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/interconnect.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
+#include <linux/workqueue.h>
 #include <asm/cputype.h>
 #include <asm/smp_plat.h>
 
@@ -139,6 +141,55 @@ struct osm_cluster_data {
 };
 
 static struct osm_cluster_data osm_clusters[2];
+static struct icc_path *osm_ddr_icc;
+static struct work_struct osm_ddr_work;
+static u32 osm_last_ddr_peak_kbps;
+
+static void osm_ddr_work_fn(struct work_struct *work)
+{
+	u32 max_khz = 0, ddr_khz, peak_kbps, avg_kbps;
+	int i, ret;
+
+	if (!osm_ddr_icc)
+		return;
+
+	for (i = 0; i < 2; i++) {
+		struct osm_cluster_data *c = &osm_clusters[i];
+		u32 idx, khz;
+
+		if (!c->osm_base || !c->lut || !c->num_entries)
+			continue;
+		idx = readl_relaxed(c->osm_base + OSM_DCVS_PERF_STATE_DESIRED_REG);
+		if (idx >= c->num_entries)
+			idx = 0;
+		khz = c->lut[idx].freq_hz / 1000;
+		if (khz > max_khz)
+			max_khz = khz;
+	}
+
+	/* Map max CPU cluster freq to stock SDM660 BIMC LPDDR4X rates (buswidth=4) */
+	if (max_khz >= 1958400)
+		ddr_khz = 1804800;
+	else if (max_khz >= 1747200)
+		ddr_khz = 1555200;
+	else if (max_khz >= 1401600)
+		ddr_khz = 1353600;
+	else if (max_khz >= 1113600)
+		ddr_khz = 1017600;
+	else if (max_khz >= 902400)
+		ddr_khz = 768000;
+	else
+		ddr_khz = 412800;
+
+	peak_kbps = ddr_khz * 4;
+	avg_kbps = peak_kbps / 3;
+	if (peak_kbps == osm_last_ddr_peak_kbps)
+		return;
+
+	ret = icc_set_bw(osm_ddr_icc, avg_kbps, peak_kbps);
+	if (!ret)
+		osm_last_ddr_peak_kbps = peak_kbps;
+}
 
 static const struct osm_lut_entry pwrcl_lut_bin014[] = {
 	{  300000000, 0x0004000f, 0x01200020, 0x1, 0 },
@@ -606,6 +657,8 @@ static int sdm660_osm_cpufreq_target_index(struct cpufreq_policy *policy,
 	writel_relaxed(index, c->osm_base + OSM_DCVS_PERF_STATE_DESIRED_REG);
 	/* Ensure frequency request reaches OSM before returning */
 	wmb();
+	if (osm_ddr_icc)
+		schedule_work(&osm_ddr_work);
 	return 0;
 }
 
@@ -751,6 +804,17 @@ static int sdm660_osm_cpufreq_probe(struct platform_device *pdev)
 	if (!osm_base || !apcs_common || !cprh_pwr || !cprh_perf || !efuse)
 		return -ENODEV;
 
+	/* Acquire optional BIMC DDR interconnect before touching CPRh/OSM HW */
+	osm_ddr_icc = devm_of_icc_get(dev, "ddr");
+	if (IS_ERR(osm_ddr_icc)) {
+		ret = PTR_ERR(osm_ddr_icc);
+		osm_ddr_icc = NULL;
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		dev_warn(dev, "DDR interconnect unavailable (%d); skipping BIMC voting\n", ret);
+	}
+	INIT_WORK(&osm_ddr_work, osm_ddr_work_fn);
+
 	ret = enable_osm_clock(pdev, apcs_common);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to enable OSM clocks\n");
@@ -824,6 +888,11 @@ static int sdm660_osm_cpufreq_probe(struct platform_device *pdev)
 	ret = cpufreq_register_driver(&sdm660_osm_cpufreq_driver);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register cpufreq\n");
+
+	if (osm_ddr_icc) {
+		dev_info(dev, "BIMC DDR interconnect scaling enabled\n");
+		schedule_work(&osm_ddr_work);
+	}
 
 	return 0;
 }
