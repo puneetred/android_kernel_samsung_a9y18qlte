@@ -65,6 +65,23 @@
 #define OSM_CYCLE_COUNTER_CTRL_REG		0x1F00
 #define OSM_CYCLE_COUNTER_STATUS_REG		0x1F04
 #define OSM_DCVS_PERF_STATE_DESIRED_REG		0x1F10
+#define OSM_DCVSH_LIMIT_REG			0x1B04
+#define OSM_WDOG_PSTATE_STATUS_REG		0x1C00
+
+#define LMH_NODE_DCVS				0x44435653
+#define LMH_CLUSTER0_NODE_ID			0x6370302D
+#define LMH_CLUSTER1_NODE_ID			0x6370312D
+#define LMH_SUB_FN_CRNT				0x43524E54
+#define LMH_SUB_FN_REL				0x52454C00
+#define LMH_SUB_FN_BCL				0x42434C00
+#define LMH_SUB_FN_THERMAL			0x54484D4C
+#define LMH_ALGO_MODE_ENABLE			0x454E424C
+#define LMH_TH_HI_THRESHOLD			0x48494748
+#define LMH_TH_LOW_THRESHOLD			0x4C4F5700
+#define LMH_TH_ARM_THRESHOLD			0x41524D00
+#define SDM660_LMH_TEMP_ARM_MC			65000
+#define SDM660_LMH_TEMP_LOW_MC			94500
+#define SDM660_LMH_TEMP_HIGH_MC			95000
 
 #define SAW4_AVS_CTL				0x904
 #define SAW4_AVS_LIMIT				0x908
@@ -145,13 +162,10 @@ static struct icc_path *osm_ddr_icc;
 static struct work_struct osm_ddr_work;
 static u32 osm_last_ddr_peak_kbps;
 
-static void osm_ddr_work_fn(struct work_struct *work)
+static u32 osm_calc_ddr_peak_kbps(void)
 {
-	u32 max_khz = 0, ddr_khz, peak_kbps, avg_kbps;
-	int i, ret;
-
-	if (!osm_ddr_icc)
-		return;
+	u32 max_khz = 0, ddr_khz;
+	int i;
 
 	for (i = 0; i < 2; i++) {
 		struct osm_cluster_data *c = &osm_clusters[i];
@@ -181,14 +195,25 @@ static void osm_ddr_work_fn(struct work_struct *work)
 	else
 		ddr_khz = 412800;
 
-	peak_kbps = ddr_khz * 4;
+	return ddr_khz * 4;
+}
+
+static void osm_ddr_work_fn(struct work_struct *work)
+{
+	u32 peak_kbps, avg_kbps;
+	int ret;
+
+	if (!osm_ddr_icc)
+		return;
+
+	peak_kbps = osm_calc_ddr_peak_kbps();
 	avg_kbps = peak_kbps / 3;
-	if (peak_kbps == osm_last_ddr_peak_kbps)
+	if (peak_kbps == READ_ONCE(osm_last_ddr_peak_kbps))
 		return;
 
 	ret = icc_set_bw(osm_ddr_icc, avg_kbps, peak_kbps);
 	if (!ret)
-		osm_last_ddr_peak_kbps = peak_kbps;
+		WRITE_ONCE(osm_last_ddr_peak_kbps, peak_kbps);
 }
 
 static const struct osm_lut_entry pwrcl_lut_bin014[] = {
@@ -646,6 +671,73 @@ static void init_cluster_osm(struct osm_cluster_data *c)
 		cyc1 - cyc0, cpr_sts, saw_avs, saw_lim, saw_pmic);
 }
 
+static void init_cluster_lmh(struct osm_cluster_data *c)
+{
+	u32 node_id, lim_raw;
+	int r_crnt, r_rel, r_bcl, r_thml, r_prof, r_arm, r_hi, r_lo;
+
+	if (!qcom_scm_is_available() || !qcom_scm_lmh_dcvsh_available()) {
+		pr_warn("cluster%d LMh-DCVS SCM interface unavailable\n",
+			c->cluster_id);
+		return;
+	}
+
+	node_id = c->cluster_id ? LMH_CLUSTER1_NODE_ID : LMH_CLUSTER0_NODE_ID;
+
+	r_crnt = qcom_scm_lmh_dcvsh(LMH_SUB_FN_CRNT, LMH_ALGO_MODE_ENABLE, 1,
+				    LMH_NODE_DCVS, node_id, 0);
+	r_rel = qcom_scm_lmh_dcvsh(LMH_SUB_FN_REL, LMH_ALGO_MODE_ENABLE, 1,
+				   LMH_NODE_DCVS, node_id, 0);
+	r_bcl = qcom_scm_lmh_dcvsh(LMH_SUB_FN_BCL, LMH_ALGO_MODE_ENABLE, 1,
+				   LMH_NODE_DCVS, node_id, 0);
+	r_thml = qcom_scm_lmh_dcvsh(LMH_SUB_FN_THERMAL, LMH_ALGO_MODE_ENABLE, 1,
+				    LMH_NODE_DCVS, node_id, 0);
+	r_prof = qcom_scm_lmh_profile_change(0x1);
+	r_arm = qcom_scm_lmh_dcvsh(LMH_SUB_FN_THERMAL, LMH_TH_ARM_THRESHOLD,
+				   SDM660_LMH_TEMP_ARM_MC,
+				   LMH_NODE_DCVS, node_id, 0);
+	r_hi = qcom_scm_lmh_dcvsh(LMH_SUB_FN_THERMAL, LMH_TH_HI_THRESHOLD,
+				  SDM660_LMH_TEMP_HIGH_MC,
+				  LMH_NODE_DCVS, node_id, 0);
+	r_lo = qcom_scm_lmh_dcvsh(LMH_SUB_FN_THERMAL, LMH_TH_LOW_THRESHOLD,
+				  SDM660_LMH_TEMP_LOW_MC,
+				  LMH_NODE_DCVS, node_id, 0);
+
+	lim_raw = readl_relaxed(c->osm_base + OSM_DCVSH_LIMIT_REG);
+	pr_info("cluster%d LMh-DCVS init (crnt=%d rel=%d bcl=%d thml=%d prof=%d arm=%d hi=%d lo=%d, lim_reg=0x%x -> %u kHz)\n",
+		c->cluster_id, r_crnt, r_rel, r_bcl, r_thml, r_prof,
+		r_arm, r_hi, r_lo, lim_raw, (lim_raw & 0x3ff) * 19200);
+}
+
+static ssize_t osm_status_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	int i, len = 0;
+
+	for (i = 0; i < 2; i++) {
+		struct osm_cluster_data *c = &osm_clusters[i];
+		u32 idx, req_khz, lim_raw, lim_khz, pstate, llm_dis, cpr_sts, saw_pmic = 0;
+
+		if (!c->osm_base || !c->lut)
+			continue;
+		idx = readl_relaxed(c->osm_base + OSM_DCVS_PERF_STATE_DESIRED_REG);
+		req_khz = (idx < c->num_entries) ? (c->lut[idx].freq_hz / 1000) : 0;
+		lim_raw = readl_relaxed(c->osm_base + OSM_DCVSH_LIMIT_REG);
+		lim_khz = (lim_raw & 0x3ff) * 19200;
+		pstate = readl_relaxed(c->osm_base + OSM_WDOG_PSTATE_STATUS_REG);
+		llm_dis = readl_relaxed(c->osm_base + OSM_LLM_INTF_DCVS_DISABLE);
+		cpr_sts = c->cprh_base ? readl_relaxed(c->cprh_base + CPRH_REG_STATUS) : 0;
+		if (c->saw_base)
+			saw_pmic = readl_relaxed(c->saw_base + SAW4_PMIC_STS);
+
+		len += sysfs_emit_at(buf, len,
+			"cl%d: idx=%u req=%u lim_reg=0x%08x lim=%u pstate=0x%08x llm_dis=0x%x cpr=0x%x saw=0x%x\n",
+			i, idx, req_khz, lim_raw, lim_khz, pstate, llm_dis, cpr_sts, saw_pmic);
+	}
+	return len;
+}
+static DEVICE_ATTR_RO(osm_status);
+
 static int sdm660_osm_cpufreq_target_index(struct cpufreq_policy *policy,
 					   unsigned int index)
 {
@@ -657,7 +749,8 @@ static int sdm660_osm_cpufreq_target_index(struct cpufreq_policy *policy,
 	writel_relaxed(index, c->osm_base + OSM_DCVS_PERF_STATE_DESIRED_REG);
 	/* Ensure frequency request reaches OSM before returning */
 	wmb();
-	if (osm_ddr_icc)
+	if (osm_ddr_icc &&
+	    osm_calc_ddr_peak_kbps() != READ_ONCE(osm_last_ddr_peak_kbps))
 		schedule_work(&osm_ddr_work);
 	return 0;
 }
@@ -666,7 +759,7 @@ static unsigned int sdm660_osm_cpufreq_get(unsigned int cpu)
 {
 	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(cpu);
 	struct osm_cluster_data *c;
-	u32 idx;
+	u32 idx, req_khz, lim_khz;
 
 	if (!policy)
 		return 0;
@@ -674,9 +767,15 @@ static unsigned int sdm660_osm_cpufreq_get(unsigned int cpu)
 	c = policy->driver_data;
 	idx = readl_relaxed(c->osm_base + OSM_DCVS_PERF_STATE_DESIRED_REG);
 	if (idx >= c->num_entries)
-		return c->lut[0].freq_hz / 1000;
+		req_khz = c->lut[0].freq_hz / 1000;
+	else
+		req_khz = c->lut[idx].freq_hz / 1000;
 
-	return c->lut[idx].freq_hz / 1000;
+	lim_khz = (readl_relaxed(c->osm_base + OSM_DCVSH_LIMIT_REG) & 0x3ff) * 19200;
+	if (lim_khz >= 300000 && lim_khz < req_khz)
+		return lim_khz;
+
+	return req_khz;
 }
 
 static int sdm660_osm_cpufreq_init(struct cpufreq_policy *policy)
@@ -877,6 +976,7 @@ static int sdm660_osm_cpufreq_probe(struct platform_device *pdev)
 
 		init_cluster_cprh(c, efuse, speedbin);
 		init_cluster_osm(c);
+		init_cluster_lmh(c);
 	}
 
 	for_each_possible_cpu(cpu) {
@@ -888,6 +988,9 @@ static int sdm660_osm_cpufreq_probe(struct platform_device *pdev)
 	ret = cpufreq_register_driver(&sdm660_osm_cpufreq_driver);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register cpufreq\n");
+
+	if (device_create_file(dev, &dev_attr_osm_status))
+		dev_warn(dev, "failed to create osm_status sysfs file\n");
 
 	if (osm_ddr_icc) {
 		dev_info(dev, "BIMC DDR interconnect scaling enabled\n");

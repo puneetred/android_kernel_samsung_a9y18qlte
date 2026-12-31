@@ -87,57 +87,105 @@
 
 &CPU0 {
 	compatible = "qcom,kryo260";
-	capacity-dmips-mhz = <640>;
-	dynamic-power-coefficient = <150>;
+	capacity-dmips-mhz = <520>;
+	dynamic-power-coefficient = <180>;
+	i-cache-size = <0x8000>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <128>;
+	d-cache-size = <0x8000>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <128>;
 	/delete-property/ operating-points-v2;
 };
 
 &CPU1 {
 	compatible = "qcom,kryo260";
-	capacity-dmips-mhz = <640>;
-	dynamic-power-coefficient = <150>;
+	capacity-dmips-mhz = <520>;
+	dynamic-power-coefficient = <180>;
+	i-cache-size = <0x8000>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <128>;
+	d-cache-size = <0x8000>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <128>;
 	/delete-property/ operating-points-v2;
 };
 
 &CPU2 {
 	compatible = "qcom,kryo260";
-	capacity-dmips-mhz = <640>;
-	dynamic-power-coefficient = <150>;
+	capacity-dmips-mhz = <520>;
+	dynamic-power-coefficient = <180>;
+	i-cache-size = <0x8000>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <128>;
+	d-cache-size = <0x8000>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <128>;
 	/delete-property/ operating-points-v2;
 };
 
 &CPU3 {
 	compatible = "qcom,kryo260";
-	capacity-dmips-mhz = <640>;
-	dynamic-power-coefficient = <150>;
+	capacity-dmips-mhz = <520>;
+	dynamic-power-coefficient = <180>;
+	i-cache-size = <0x8000>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <128>;
+	d-cache-size = <0x8000>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <128>;
 	/delete-property/ operating-points-v2;
 };
 
 &CPU4 {
 	compatible = "qcom,kryo260";
 	capacity-dmips-mhz = <1024>;
-	dynamic-power-coefficient = <450>;
+	dynamic-power-coefficient = <280>;
+	i-cache-size = <0x10000>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <256>;
+	d-cache-size = <0x10000>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <256>;
 	/delete-property/ operating-points-v2;
 };
 
 &CPU5 {
 	compatible = "qcom,kryo260";
 	capacity-dmips-mhz = <1024>;
-	dynamic-power-coefficient = <450>;
+	dynamic-power-coefficient = <280>;
+	i-cache-size = <0x10000>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <256>;
+	d-cache-size = <0x10000>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <256>;
 	/delete-property/ operating-points-v2;
 };
 
 &CPU6 {
 	compatible = "qcom,kryo260";
 	capacity-dmips-mhz = <1024>;
-	dynamic-power-coefficient = <450>;
+	dynamic-power-coefficient = <280>;
+	i-cache-size = <0x10000>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <256>;
+	d-cache-size = <0x10000>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <256>;
 	/delete-property/ operating-points-v2;
 };
 
 &CPU7 {
 	compatible = "qcom,kryo260";
 	capacity-dmips-mhz = <1024>;
-	dynamic-power-coefficient = <450>;
+	dynamic-power-coefficient = <280>;
+	i-cache-size = <0x10000>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <256>;
+	d-cache-size = <0x10000>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <256>;
 	/delete-property/ operating-points-v2;
 };
 
