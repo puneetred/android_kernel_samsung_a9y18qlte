@@ -15,6 +15,7 @@
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/interconnect.h>
 #include <linux/io.h>
+#include <linux/irq_work.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -160,6 +161,7 @@ struct osm_cluster_data {
 static struct osm_cluster_data osm_clusters[2];
 static struct icc_path *osm_ddr_icc;
 static struct work_struct osm_ddr_work;
+static struct irq_work osm_ddr_irq_work;
 static u32 osm_last_ddr_peak_kbps;
 
 static u32 osm_calc_ddr_peak_kbps(void)
@@ -214,6 +216,11 @@ static void osm_ddr_work_fn(struct work_struct *work)
 	ret = icc_set_bw(osm_ddr_icc, avg_kbps, peak_kbps);
 	if (!ret)
 		WRITE_ONCE(osm_last_ddr_peak_kbps, peak_kbps);
+}
+
+static void osm_ddr_irq_work_fn(struct irq_work *work)
+{
+	schedule_work(&osm_ddr_work);
 }
 
 static const struct osm_lut_entry pwrcl_lut_bin014[] = {
@@ -755,6 +762,28 @@ static int sdm660_osm_cpufreq_target_index(struct cpufreq_policy *policy,
 	return 0;
 }
 
+static unsigned int sdm660_osm_cpufreq_fast_switch(struct cpufreq_policy *policy,
+						   unsigned int target_freq)
+{
+	struct osm_cluster_data *c = policy->driver_data;
+	int idx;
+
+	if (!c || !c->num_entries)
+		return 0;
+
+	idx = cpufreq_table_find_index_l(policy, target_freq, false);
+	if (idx < 0 || idx >= c->num_entries)
+		return 0;
+
+	writel_relaxed(idx, c->osm_base + OSM_DCVS_PERF_STATE_DESIRED_REG);
+	wmb();
+	if (osm_ddr_icc &&
+	    osm_calc_ddr_peak_kbps() != READ_ONCE(osm_last_ddr_peak_kbps))
+		irq_work_queue(&osm_ddr_irq_work);
+
+	return c->lut[idx].freq_hz / 1000;
+}
+
 static unsigned int sdm660_osm_cpufreq_get(unsigned int cpu)
 {
 	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(cpu);
@@ -794,6 +823,7 @@ static int sdm660_osm_cpufreq_init(struct cpufreq_policy *policy)
 	policy->freq_table = c->freq_table;
 	policy->cpuinfo.transition_latency = 50000;
 	policy->dvfs_possible_from_any_cpu = true;
+	policy->fast_switch_possible = true;
 	c->policy = policy;
 
 	if (cpu_dev) {
@@ -822,6 +852,7 @@ static struct cpufreq_driver sdm660_osm_cpufreq_driver = {
 			  CPUFREQ_IS_COOLING_DEV,
 	.verify		= cpufreq_generic_frequency_table_verify,
 	.target_index	= sdm660_osm_cpufreq_target_index,
+	.fast_switch	= sdm660_osm_cpufreq_fast_switch,
 	.get		= sdm660_osm_cpufreq_get,
 	.init		= sdm660_osm_cpufreq_init,
 	.exit		= sdm660_osm_cpufreq_exit,
@@ -913,6 +944,7 @@ static int sdm660_osm_cpufreq_probe(struct platform_device *pdev)
 		dev_warn(dev, "DDR interconnect unavailable (%d); skipping BIMC voting\n", ret);
 	}
 	INIT_WORK(&osm_ddr_work, osm_ddr_work_fn);
+	init_irq_work(&osm_ddr_irq_work, osm_ddr_irq_work_fn);
 
 	ret = enable_osm_clock(pdev, apcs_common);
 	if (ret)

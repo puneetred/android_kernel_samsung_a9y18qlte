@@ -102,7 +102,8 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 
 	delta_ns = time - sg_policy->last_freq_update_time;
 
-	return delta_ns >= sg_policy->freq_update_delay_ns;
+	return delta_ns >= min_t(s64, sg_policy->freq_update_delay_ns,
+				 500 * NSEC_PER_USEC);
 }
 
 static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
@@ -122,6 +123,10 @@ static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 		    !cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS))
 			return false;
 	} else if (sg_policy->next_freq == next_freq) {
+		return false;
+	} else if (next_freq < sg_policy->next_freq &&
+		   (s64)(time - sg_policy->last_freq_update_time) <
+			sg_policy->freq_update_delay_ns) {
 		return false;
 	}
 
