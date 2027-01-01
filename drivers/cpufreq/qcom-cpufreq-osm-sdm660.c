@@ -17,6 +17,7 @@
 #include <linux/io.h>
 #include <linux/irq_work.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -96,20 +97,43 @@
 
 #define CPR3_REG_CPR_CTL			0x4
 #define CPR3_CPR_CTL_LOOP_EN			BIT(0)
+#define CPR3_CPR_CTL_IDLE_CLOCKS_SHIFT		1
+#define CPR3_CPR_CTL_COUNT_MODE_SHIFT		6
+#define CPR3_CPR_CTL_COUNT_REPEAT_SHIFT		9
+#define CPR3_REG_CPR_TIMER_AUTO_CONT		0xC
+#define CPR3_REG_CPR_STEP_QUOT			0x14
+#define CPR3_REG_GCNT(ro)			(0xA0 + 4 * (ro))
+#define CPR3_REG_SENSOR_OWNER(s)		(0x200 + 4 * (s))
+#define CPR3_REG_THRESH(t)			(0x808 + 0x440 * (t))
+#define CPR3_REG_RO_MASK(t)			(0x80C + 0x440 * (t))
+#define CPR3_REG_RESULT0(t)			(0x810 + 0x440 * (t))
+#define CPR3_REG_TARGET_QUOT(t, ro)		(0x840 + 0x440 * (t) + 4 * (ro))
 #define CPR4_REG_MISC				0x700
 #define CPR4_MISC_RESET_STEP_QUOT_LOOP_EN	BIT(2)
+#define CPR4_MISC_MARGIN_TABLE_ROW_SELECT_MASK	GENMASK(23, 20)
+#define CPR4_MISC_MARGIN_TABLE_ROW_SELECT_SHIFT	20
 #define CPR4_REG_SAW_ERROR_STEP_LIMIT		0x7A4
 #define CPR4_REG_MARGIN_TEMP_CORE_TIMERS	0x7A8
 #define CPR4_REG_MARGIN_ADJ_CTL			0x7F8
+#define CPR4_MARGIN_ADJ_CTL_CORE_ADJ_EN		BIT(1)
+#define CPR4_MARGIN_ADJ_CTL_TEMP_ADJ_EN		BIT(2)
+#define CPR4_MARGIN_ADJ_CTL_BOOST_EN		BIT(0)
 #define CPR4_MARGIN_ADJ_CTL_HW_CLOSED_LOOP_EN	BIT(4)
 #define CPR4_MARGIN_ADJ_CTL_PER_RO_KV_MARGIN_EN	BIT(7)
+#define CPR4_MARGIN_ADJ_CTL_KV_MARGIN_ADJ_EN	BIT(8)
 #define CPR4_MARGIN_ADJ_CTL_PMIC_STEP_SIZE_MASK	GENMASK(16, 12)
 #define CPR4_MARGIN_ADJ_CTL_PMIC_STEP_SIZE_SHIFT 12
+#define CPR4_MARGIN_ADJ_CTL_MAX_NUM_CORES_MASK	GENMASK(25, 22)
+#define CPR4_MARGIN_ADJ_CTL_MAX_NUM_CORES_SHIFT	22
 #define CPR4_MARGIN_ADJ_CTL_KV_STEP_QUOT_MASK	GENMASK(31, 26)
 #define CPRH_REG_CORNER(c)			(0x3A00 + 4 * (c))
 #define CPRH_CORNER_INIT_VOLT_MASK		GENMASK(7, 0)
 #define CPRH_CORNER_FLOOR_VOLT_SHIFT		8
 #define CPRH_CORNER_FLOOR_VOLT_MASK		GENMASK(15, 8)
+#define CPRH_CORNER_QUOT_DELTA_SHIFT		16
+#define CPRH_CORNER_QUOT_DELTA_MASK		GENMASK(24, 16)
+#define CPRH_CORNER_RO_SEL_SHIFT		25
+#define CPRH_CORNER_RO_SEL_MASK			GENMASK(28, 25)
 #define CPRH_CORNER_CPR_CL_DISABLE		BIT(29)
 
 #define CPRH_REG_CTL				0x3AA0
@@ -118,6 +142,13 @@
 #define CPRH_CTL_BASE_VOLT_SHIFT		1
 #define CPRH_CTL_MODE_SWITCH_DELAY_SHIFT	17
 #define CPRH_CTL_VOLT_MULT_SHIFT		25
+
+#define CPR3_RO_COUNT				16
+#define CPRH_DELTA_QUOT_STEP_FACTOR		4
+#define CPRH_KBSS_QUOT_OFFSET_SCALE		5
+#define SDM660_APM_HYST_UV			20000
+#define SDM660_PWR_SENSOR_COUNT			6
+#define SDM660_PERF_SENSOR_COUNT		9
 
 #define SDM660_CPR_BASE_UV			400000
 #define SDM660_CPR_STEP_UV			4000
@@ -301,6 +332,74 @@ static const int perfcl_ref_uv[5]  = { 724000, 788000, 868000, 988000, 1068000 }
 static const int pwrcl_adj_uv[5]   = { -4000, 4000, 7000, 19000, -8000 };
 static const int perfcl_adj_uv[5]  = { 16000, 27000, 39000, 39000, 20000 };
 
+static const struct fuse_seg pwrcl_ro_sel_fuse[5][3] = {
+	{ { 67, 12, 15 }, { } },
+	{ { 67,  8, 11 }, { } },
+	{ { 65, 56, 59 }, { } },
+	{ { 67,  4,  7 }, { } },
+	{ { 67,  0,  3 }, { } },
+};
+
+static const struct fuse_seg perfcl_ro_sel_fuse[5][3] = {
+	{ { 68, 61, 63 }, { 69,  0,  0 }, { } },
+	{ { 69,  1,  4 }, { } },
+	{ { 68, 57, 60 }, { } },
+	{ { 68, 53, 56 }, { } },
+	{ { 66, 14, 17 }, { } },
+};
+
+static const struct fuse_seg pwrcl_tquot_fuse[5][3] = {
+	{ { 68, 12, 23 }, { } },
+	{ { 68,  0, 11 }, { } },
+	{ { 71,  9, 20 }, { } },
+	{ { 67, 52, 63 }, { } },
+	{ { 67, 40, 51 }, { } },
+};
+
+static const struct fuse_seg perfcl_tquot_fuse[5][3] = {
+	{ { 69, 53, 63 }, { 70,  0,  0 }, { } },
+	{ { 70,  1, 12 }, { } },
+	{ { 69, 41, 52 }, { } },
+	{ { 69, 29, 40 }, { } },
+	{ { 70, 48, 59 }, { } },
+};
+
+static const struct fuse_seg pwrcl_qoff_fuse[5][3] = {
+	{ { } },
+	{ { 68, 38, 44 }, { } },
+	{ { 71, 21, 27 }, { } },
+	{ { 68, 31, 37 }, { } },
+	{ { 68, 24, 30 }, { } },
+};
+
+static const struct fuse_seg perfcl_qoff_fuse[5][3] = {
+	{ { } },
+	{ { 70, 27, 33 }, { } },
+	{ { 70, 20, 26 }, { } },
+	{ { 70, 13, 19 }, { } },
+	{ { 70, 60, 63 }, { 71,  0,  2 }, { } },
+};
+
+static const int pwrcl_ro_scale[CPR3_RO_COUNT] = {
+	3600, 3600, 3830, 2430, 2520, 2700, 1790, 1760,
+	1970, 1880, 2110, 2010, 2510, 4900, 4370, 4780,
+};
+
+static const int perfcl_ro_scale[CPR3_RO_COUNT] = {
+	4040, 4230,    0, 2210, 2560, 2450, 2230, 2220,
+	2410, 2300, 2560, 2470, 1600, 3120, 2620, 2280,
+};
+
+static const int pwrcl_cl_adj_uv[5]  = { -32000, -30000, -29000, -23000, -21000 };
+static const int perfcl_cl_adj_uv[5] = { -22000,  -9000,  -7000,  -2000,  11000 };
+
+static const u32 pwrcl_max_range_uv[8] = {
+	32000, 32000, 32000, 40000, 44000, 40000, 40000, 40000
+};
+static const u32 perfcl_max_range_uv[7] = {
+	40000, 40000, 40000, 40000, 66000, 66000, 40000
+};
+
 static const u32 pwrcl_floor_uv[8] = {
 	588000, 588000, 596000, 652000, 712000, 744000, 784000, 844000
 };
@@ -321,6 +420,32 @@ static inline u32 read_fuse_bits(void __iomem *efuse_base,
 	u8 bits = seg->end - seg->start + 1;
 
 	return (u32)((row_val >> seg->start) & ((1ULL << bits) - 1));
+}
+
+static u64 read_fuse_param(void __iomem *efuse_base,
+			   const struct fuse_seg *segs)
+{
+	u64 val = 0;
+	int bits_total = 0;
+
+	while (segs->row || segs->start || segs->end) {
+		u64 row_val = readq_relaxed(efuse_base + segs->row * 8);
+		u8 bits = segs->end - segs->start + 1;
+		u64 chunk = (row_val >> segs->start) & ((1ULL << bits) - 1);
+
+		val |= chunk << bits_total;
+		bits_total += bits;
+		segs++;
+	}
+
+	return val;
+}
+
+static int cpr3_quot_adj(int ro_scale, int volt_adj_uv)
+{
+	s64 tmp = (s64)ro_scale * (s64)volt_adj_uv;
+
+	return (int)div_s64(tmp, 1000000);
 }
 
 static int decode_open_loop_fuse(int ref_uv, u32 fuse)
@@ -356,23 +481,50 @@ static void init_cluster_cprh(struct osm_cluster_data *c, void __iomem *efuse,
 			      u32 speedbin)
 {
 	int fuse_uv[5];
+	u32 ro_sel[5], tquot[5], qoff[5];
+	s64 raw_hi[5], raw_lo[5], q_hi[5], q_lo[5];
+	u32 corner_floor_uv[MAX_CORNERS];
+	u32 corner_ro[MAX_CORNERS] = { };
+	u32 corner_tquot[MAX_CORNERS] = { };
+	u32 delta_quot_steps[MAX_CORNERS] = { };
+	u32 base_quots[CPR3_RO_COUNT] = { };
+	u32 ro_used = 0;
+	int fmax[5];
 	const struct fuse_seg *segs = c->cluster_id == 0 ?
 		pwrcl_init_v_fuse : perfcl_init_v_fuse;
+	const struct fuse_seg (*ro_segs)[3] = c->cluster_id == 0 ?
+		pwrcl_ro_sel_fuse : perfcl_ro_sel_fuse;
+	const struct fuse_seg (*tq_segs)[3] = c->cluster_id == 0 ?
+		pwrcl_tquot_fuse : perfcl_tquot_fuse;
+	const struct fuse_seg (*qo_segs)[3] = c->cluster_id == 0 ?
+		pwrcl_qoff_fuse : perfcl_qoff_fuse;
 	const int *ref_uv = c->cluster_id == 0 ? pwrcl_ref_uv : perfcl_ref_uv;
 	const int *adj_uv = c->cluster_id == 0 ? pwrcl_adj_uv : perfcl_adj_uv;
+	const int *ro_scale = c->cluster_id == 0 ? pwrcl_ro_scale : perfcl_ro_scale;
+	const int *cl_adj = c->cluster_id == 0 ? pwrcl_cl_adj_uv : perfcl_cl_adj_uv;
+	const u32 *max_range = c->cluster_id == 0 ? pwrcl_max_range_uv : perfcl_max_range_uv;
 	const u32 *floor_tbl = c->cluster_id == 0 ?
 		pwrcl_floor_uv : perfcl_floor_uv;
 	const u32 *ceil_tbl = c->cluster_id == 0 ?
 		pwrcl_ceil_uv : perfcl_ceil_uv;
-	int i, n_corners = c->num_entries;
+	int i, f, s, ro, n_corners = c->num_entries;
+	int sensor_count = c->cluster_id ? SDM660_PERF_SENSOR_COUNT : SDM660_PWR_SENSOR_COUNT;
+	bool cl_ok = true;
 	u32 reg, cpr_ctl;
 
 	for (i = 0; i < 5; i++) {
 		u32 raw = read_fuse_bits(efuse, &segs[i]);
 
 		fuse_uv[i] = decode_open_loop_fuse(ref_uv[i], raw) + adj_uv[i];
-		if (c->cluster_id == 1 && speedbin == 3 && i == 4)
+		ro_sel[i] = (u32)read_fuse_param(efuse, ro_segs[i]);
+		tquot[i] = (u32)read_fuse_param(efuse, tq_segs[i]);
+		qoff[i] = (u32)read_fuse_param(efuse, qo_segs[i]);
+		if (c->cluster_id == 1 && speedbin == 3 && i == 4) {
 			fuse_uv[i] = fuse_uv[3];
+			ro_sel[i] = ro_sel[3];
+			tquot[i] = tquot[3];
+			qoff[i] = qoff[3];
+		}
 		if (i > 0 && fuse_uv[i] < fuse_uv[i - 1])
 			fuse_uv[i] = fuse_uv[i - 1];
 	}
@@ -401,6 +553,11 @@ static void init_cluster_cprh(struct osm_cluster_data *c, void __iomem *efuse,
 				c->lut[6].freq_hz);
 			c->open_loop_uv[7] = fuse_uv[4];
 		}
+		fmax[0] = 1;
+		fmax[1] = 2;
+		fmax[2] = 3;
+		fmax[3] = 4;
+		fmax[4] = n_corners - 1;
 	} else {
 		/* perfcl: fmax_map = <2 3 4 6 7> (0-based: 1,2,3,5,6) */
 		c->open_loop_uv[0] = fuse_uv[0];
@@ -414,11 +571,22 @@ static void init_cluster_cprh(struct osm_cluster_data *c, void __iomem *efuse,
 				c->lut[4].freq_hz);
 			c->open_loop_uv[5] = fuse_uv[3];
 			c->open_loop_uv[6] = fuse_uv[4];
+			fmax[0] = 1;
+			fmax[1] = 2;
+			fmax[2] = 3;
+			fmax[3] = 5;
+			fmax[4] = 6;
 		} else {
 			c->open_loop_uv[4] = fuse_uv[3];
+			fmax[0] = 1;
+			fmax[1] = 2;
+			fmax[2] = 3;
+			fmax[3] = 4;
+			fmax[4] = 4;
 		}
 	}
 
+	/* Compute quantized open-loop and closed-loop floor voltages per corner */
 	c->apm_threshold_vc = 0;
 	c->apm_threshold_pre_vc = 0;
 	for (i = 0; i < n_corners; i++) {
@@ -426,22 +594,159 @@ static void init_cluster_cprh(struct osm_cluster_data *c, void __iomem *efuse,
 		u32 ce = ceil_tbl[i];
 		u32 ol = clamp(c->open_loop_uv[i], fl, ce);
 		u32 ol_step = volt_to_cprh_steps(ol);
-		u32 fl_step = volt_to_cprh_steps(fl);
 
-		c->open_loop_uv[i] = SDM660_CPR_BASE_UV + ol_step * SDM660_CPR_STEP_UV;
+		ol = SDM660_CPR_BASE_UV + ol_step * SDM660_CPR_STEP_UV;
+		c->open_loop_uv[i] = ol;
 
-		if (!c->apm_threshold_vc && c->open_loop_uv[i] >= SDM660_APM_CROSSOVER_UV) {
+		if (ol > max_range[i] && ol - max_range[i] > fl)
+			fl = ol - max_range[i];
+		if (ol >= SDM660_APM_CROSSOVER_UV && fl < SDM660_APM_CROSSOVER_UV)
+			fl = max_t(u32, fl, SDM660_APM_CROSSOVER_UV - SDM660_APM_HYST_UV);
+		if (fl > ol)
+			fl = ol;
+		corner_floor_uv[i] = fl;
+
+		if (!c->apm_threshold_vc && ol >= SDM660_APM_CROSSOVER_UV) {
 			c->apm_threshold_vc = i;
 			c->apm_threshold_pre_vc = i > 0 ? i - 1 : 0;
 		}
+	}
 
-		reg = (ol_step & CPRH_CORNER_INIT_VOLT_MASK) |
-		      ((fl_step << CPRH_CORNER_FLOOR_VOLT_SHIFT) & CPRH_CORNER_FLOOR_VOLT_MASK) |
-		      CPRH_CORNER_CPR_CL_DISABLE;
+	/* Validate RO selects and compute per-corner target quotients */
+	for (f = 0; f < 5; f++) {
+		if (ro_sel[f] >= CPR3_RO_COUNT) {
+			cl_ok = false;
+			break;
+		}
+	}
+
+	if (cl_ok) {
+		raw_hi[0] = raw_lo[0] = tquot[0];
+		q_hi[0] = q_lo[0] = (s64)tquot[0] + cpr3_quot_adj(ro_scale[ro_sel[0]], cl_adj[0]);
+		if (q_hi[0] < 0)
+			q_hi[0] = q_lo[0] = 0;
+
+		for (f = 1; f < 5; f++) {
+			raw_hi[f] = tquot[f];
+			if (ro_sel[f] == ro_sel[f - 1])
+				raw_lo[f] = raw_hi[f - 1];
+			else
+				raw_lo[f] = max_t(s64, 0, raw_hi[f] -
+						  (s64)qoff[f] * CPRH_KBSS_QUOT_OFFSET_SCALE);
+			if (raw_hi[f] < raw_lo[f])
+				raw_hi[f] = raw_lo[f];
+
+			q_hi[f] = raw_hi[f] + cpr3_quot_adj(ro_scale[ro_sel[f]], cl_adj[f]);
+			if (ro_sel[f] == ro_sel[f - 1])
+				q_lo[f] = q_hi[f - 1];
+			else
+				q_lo[f] = raw_lo[f] + cpr3_quot_adj(ro_scale[ro_sel[f]], cl_adj[f - 1]);
+			if (q_hi[f] < q_lo[f])
+				q_hi[f] = q_lo[f];
+			if (q_lo[f] < 0)
+				q_lo[f] = 0;
+			if (q_hi[f] < 0)
+				q_hi[f] = 0;
+		}
+
+		for (i = 0; i <= fmax[0] && i < n_corners; i++) {
+			corner_ro[i] = ro_sel[0];
+			corner_tquot[i] = (u32)q_hi[0];
+		}
+		for (f = 1; f < 5; f++) {
+			u64 freq_low = c->lut[fmax[f - 1]].freq_hz;
+			u64 freq_high = c->lut[fmax[f]].freq_hz;
+
+			for (i = fmax[f - 1] + 1; i <= fmax[f] && i < n_corners; i++) {
+				corner_ro[i] = ro_sel[f];
+				if (q_lo[f] <= q_hi[f] && freq_low < freq_high)
+					corner_tquot[i] = interpolate_uv(freq_low, (u64)q_lo[f],
+									 freq_high, (u64)q_hi[f],
+									 c->lut[i].freq_hz);
+				else
+					corner_tquot[i] = (u32)q_hi[f];
+			}
+		}
+
+		for (ro = 0; ro < CPR3_RO_COUNT; ro++) {
+			u32 min_q = UINT_MAX;
+
+			for (i = 0; i < n_corners; i++) {
+				if (corner_ro[i] == ro && corner_tquot[i])
+					min_q = min(min_q, corner_tquot[i]);
+			}
+			if (min_q != UINT_MAX) {
+				base_quots[ro] = min_q;
+				ro_used |= BIT(ro);
+			}
+		}
+
+		if (!ro_used)
+			cl_ok = false;
+
+		for (i = 0; i < n_corners && cl_ok; i++) {
+			ro = corner_ro[i];
+			if (ro >= CPR3_RO_COUNT || !corner_tquot[i] ||
+			    corner_tquot[i] < base_quots[ro]) {
+				cl_ok = false;
+				break;
+			}
+			delta_quot_steps[i] = DIV_ROUND_UP(corner_tquot[i] - base_quots[ro],
+							   CPRH_DELTA_QUOT_STEP_FACTOR);
+			if (delta_quot_steps[i] > 511) {
+				cl_ok = false;
+				break;
+			}
+		}
+	}
+
+	if (!cl_ok) {
+		pr_warn("cluster%d CPRh closed-loop validation failed; falling back to open-loop\n",
+			c->cluster_id);
+	} else {
+		/* Program CPR3 controller registers before enabling LOOP_EN */
+		for (ro = 0; ro < CPR3_RO_COUNT; ro++) {
+			if (ro_used & BIT(ro))
+				writel_relaxed(19, c->cprh_base + CPR3_REG_GCNT(ro));
+		}
+		writel_relaxed(96000, c->cprh_base + CPR3_REG_CPR_TIMER_AUTO_CONT);
+		writel_relaxed((15 << CPR3_CPR_CTL_IDLE_CLOCKS_SHIFT) |
+			       (0 << CPR3_CPR_CTL_COUNT_MODE_SHIFT) |
+			       (14 << CPR3_CPR_CTL_COUNT_REPEAT_SHIFT),
+			       c->cprh_base + CPR3_REG_CPR_CTL);
+		writel_relaxed(12 | (14 << 6), c->cprh_base + CPR3_REG_CPR_STEP_QUOT);
+		for (s = 0; s < sensor_count; s++)
+			writel_relaxed(0, c->cprh_base + CPR3_REG_SENSOR_OWNER(s));
+		writel_relaxed(2 | (0 << 4) | (2 << 8) | (2 << 13),
+			       c->cprh_base + CPR3_REG_THRESH(0));
+		writel_relaxed(0xFFFF & ~ro_used, c->cprh_base + CPR3_REG_RO_MASK(0));
+		for (ro = 0; ro < CPR3_RO_COUNT; ro++)
+			writel_relaxed(base_quots[ro],
+				       c->cprh_base + CPR3_REG_TARGET_QUOT(0, ro));
+	}
+
+	for (i = 0; i < n_corners; i++) {
+		u32 ol_step = volt_to_cprh_steps(c->open_loop_uv[i]);
+		u32 fl_step = volt_to_cprh_steps(cl_ok ? corner_floor_uv[i] : floor_tbl[i]);
+
+		if (cl_ok) {
+			reg = (ol_step & CPRH_CORNER_INIT_VOLT_MASK) |
+			      ((fl_step << CPRH_CORNER_FLOOR_VOLT_SHIFT) & CPRH_CORNER_FLOOR_VOLT_MASK) |
+			      ((delta_quot_steps[i] << CPRH_CORNER_QUOT_DELTA_SHIFT) & CPRH_CORNER_QUOT_DELTA_MASK) |
+			      ((corner_ro[i] << CPRH_CORNER_RO_SEL_SHIFT) & CPRH_CORNER_RO_SEL_MASK);
+			pr_info("cluster%d CPRh c%d %uMHz ol=%u fl=%u uV ro=%u tquot=%u dstep=%u\n",
+				c->cluster_id, i, c->lut[i].freq_hz / 1000000,
+				c->open_loop_uv[i], corner_floor_uv[i],
+				corner_ro[i], corner_tquot[i], delta_quot_steps[i]);
+		} else {
+			reg = (ol_step & CPRH_CORNER_INIT_VOLT_MASK) |
+			      ((fl_step << CPRH_CORNER_FLOOR_VOLT_SHIFT) & CPRH_CORNER_FLOOR_VOLT_MASK) |
+			      CPRH_CORNER_CPR_CL_DISABLE;
+		}
 		writel_relaxed(reg, c->cprh_base + CPRH_REG_CORNER(i));
 	}
 
-	/* Appended APM crossover virtual corner at corner_count */
+	/* Appended APM crossover virtual corner at corner_count (always open-loop) */
 	c->apm_crossover_vc = n_corners;
 	{
 		u32 apm_step = volt_to_cprh_steps(SDM660_APM_CROSSOVER_UV);
@@ -452,17 +757,31 @@ static void init_cluster_cprh(struct osm_cluster_data *c, void __iomem *efuse,
 		writel_relaxed(reg, c->cprh_base + CPRH_REG_CORNER(c->apm_crossover_vc));
 	}
 
-	/* Reset step quot loop, configure PMIC step size & settling timers (open-loop) */
+	/* Reset step quot loop, configure PMIC step size & settling timers */
 	reg = readl_relaxed(c->cprh_base + CPR4_REG_MISC);
+	reg &= ~CPR4_MISC_MARGIN_TABLE_ROW_SELECT_MASK;
 	reg |= CPR4_MISC_RESET_STEP_QUOT_LOOP_EN;
+	if (cl_ok)
+		reg |= (4 << CPR4_MISC_MARGIN_TABLE_ROW_SELECT_SHIFT);
 	writel_relaxed(reg, c->cprh_base + CPR4_REG_MISC);
 
 	reg = readl_relaxed(c->cprh_base + CPR4_REG_MARGIN_ADJ_CTL);
 	reg &= ~(CPR4_MARGIN_ADJ_CTL_PMIC_STEP_SIZE_MASK |
 		 CPR4_MARGIN_ADJ_CTL_KV_STEP_QUOT_MASK |
+		 CPR4_MARGIN_ADJ_CTL_MAX_NUM_CORES_MASK |
 		 CPR4_MARGIN_ADJ_CTL_PER_RO_KV_MARGIN_EN |
-		 CPR4_MARGIN_ADJ_CTL_HW_CLOSED_LOOP_EN);
+		 CPR4_MARGIN_ADJ_CTL_KV_MARGIN_ADJ_EN |
+		 CPR4_MARGIN_ADJ_CTL_HW_CLOSED_LOOP_EN |
+		 CPR4_MARGIN_ADJ_CTL_CORE_ADJ_EN |
+		 CPR4_MARGIN_ADJ_CTL_TEMP_ADJ_EN |
+		 CPR4_MARGIN_ADJ_CTL_BOOST_EN);
 	reg |= (SDM660_CPR_STEP_UV / 1000) << CPR4_MARGIN_ADJ_CTL_PMIC_STEP_SIZE_SHIFT;
+	if (cl_ok) {
+		reg |= (4 << CPR4_MARGIN_ADJ_CTL_MAX_NUM_CORES_SHIFT) |
+		       CPR4_MARGIN_ADJ_CTL_HW_CLOSED_LOOP_EN |
+		       CPR4_MARGIN_ADJ_CTL_PER_RO_KV_MARGIN_EN |
+		       CPR4_MARGIN_ADJ_CTL_KV_MARGIN_ADJ_EN;
+	}
 	writel_relaxed(reg, c->cprh_base + CPR4_REG_MARGIN_ADJ_CTL);
 
 	reg = readl_relaxed(c->cprh_base + CPR4_REG_SAW_ERROR_STEP_LIMIT);
@@ -496,9 +815,11 @@ static void init_cluster_cprh(struct osm_cluster_data *c, void __iomem *efuse,
 	writel_relaxed(cpr_ctl, c->cprh_base + CPR3_REG_CPR_CTL);
 	mb();
 
-	pr_info("cluster%d CPRh initialized (%d corners, open-loop [%u..%u] uV, apm_thr=%u)\n",
-		c->cluster_id, n_corners, c->open_loop_uv[0],
-		c->open_loop_uv[n_corners - 1], c->apm_threshold_vc);
+	pr_info("cluster%d CPRh initialized (%d corners, %s [%u..%u] uV, ro_mask=0x%x, apm_thr=%u)\n",
+		c->cluster_id, n_corners,
+		cl_ok ? "HW closed-loop" : "open-loop",
+		c->open_loop_uv[0], c->open_loop_uv[n_corners - 1],
+		ro_used, c->apm_threshold_vc);
 }
 
 static inline u32 osm_ns_to_ticks(u32 ns)
@@ -723,7 +1044,8 @@ static ssize_t osm_status_show(struct device *dev,
 
 	for (i = 0; i < 2; i++) {
 		struct osm_cluster_data *c = &osm_clusters[i];
-		u32 idx, req_khz, lim_raw, lim_khz, pstate, llm_dis, cpr_sts, saw_pmic = 0;
+		u32 idx, req_khz, lim_raw, lim_khz, pstate, llm_dis;
+		u32 cpr_sts, res0 = 0, saw_pmic = 0;
 
 		if (!c->osm_base || !c->lut)
 			continue;
@@ -733,13 +1055,19 @@ static ssize_t osm_status_show(struct device *dev,
 		lim_khz = (lim_raw & 0x3ff) * 19200;
 		pstate = readl_relaxed(c->osm_base + OSM_WDOG_PSTATE_STATUS_REG);
 		llm_dis = readl_relaxed(c->osm_base + OSM_LLM_INTF_DCVS_DISABLE);
-		cpr_sts = c->cprh_base ? readl_relaxed(c->cprh_base + CPRH_REG_STATUS) : 0;
+		if (c->cprh_base) {
+			cpr_sts = readl_relaxed(c->cprh_base + CPRH_REG_STATUS);
+			res0 = readl_relaxed(c->cprh_base + CPR3_REG_RESULT0(0));
+		} else {
+			cpr_sts = 0;
+		}
 		if (c->saw_base)
 			saw_pmic = readl_relaxed(c->saw_base + SAW4_PMIC_STS);
 
 		len += sysfs_emit_at(buf, len,
-			"cl%d: idx=%u req=%u lim_reg=0x%08x lim=%u pstate=0x%08x llm_dis=0x%x cpr=0x%x saw=0x%x\n",
-			i, idx, req_khz, lim_raw, lim_khz, pstate, llm_dis, cpr_sts, saw_pmic);
+			"cl%d: idx=%u req=%u lim_reg=0x%08x lim=%u pstate=0x%08x llm_dis=0x%x cpr=0x%x res0=0x%x saw=0x%x saw_mv=%u\n",
+			i, idx, req_khz, lim_raw, lim_khz, pstate, llm_dis,
+			cpr_sts, res0, saw_pmic, saw_pmic & 0x3ff);
 	}
 	return len;
 }
